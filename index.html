@@ -1005,6 +1005,8 @@ h1, h2, h3, p, ul { margin-top: 0; }
 .code-row .opt { min-height: 52px; flex: 0 0 auto; width: auto; padding: 6px 11px; }
 .code-row .opt-hint { font-size: 10px; }
 
+.lobby-sub-hint { font-family: 'Pretendard', sans-serif; font-size: 11px !important; line-height: 1.4 !important; color: #6a705f !important; margin-top: 2px !important; }
+
 </style>
 </head>
 <body>
@@ -3817,7 +3819,8 @@ if (typeof module !== 'undefined' && module.exports) {
       const isHost = role === 'host';
       inner = `<div class="lobby-top"><span class="lobby-tag">${isHost ? '온라인 방 만들기' : '온라인 방 입장'}</span>${connBadgeHtml(connection || { text: '연결 중…', tone: 'idle' })}</div>
         <div class="lobby-connecting"><span class="spinner" aria-hidden="true"></span><h2>${isHost ? '방을 만드는 중…' : '방에 입장하는 중…'}</h2>
-        <p>${isHost ? '잠시만 기다려 주세요. 4자리 방 코드를 준비하고 있어요.' : `코드 <b class="lobby-hint-code">${BMUI.esc(joinCode || roomCode || '····')}</b> 방을 찾고 있어요.`}</p></div>
+        <p>${isHost ? '잠시만 기다려 주세요. 4자리 방 코드를 준비하고 있어요.' : `코드 <b class="lobby-hint-code">${BMUI.esc(joinCode || roomCode || '····')}</b> 방을 찾고 있어요.`}</p>
+        <p class="lobby-sub-hint">${isHost ? '방이 열리면 초대 코드와 링크가 나타나요.' : '연결이 잘 안 되면 두 기기를 같은 와이파이에 연결해 보세요.'}</p></div>
         <div class="lobby-bottom"><button type="button" class="opt skip" data-lobby-home><span class="opt-main"><span class="opt-label">취소</span></span></button></div>`;
     } else if (lobbyPhase === 'error') {
       const err = lobbyError || { title: '연결할 수 없어요', message: '잠시 후 다시 시도해 주세요.' };
@@ -4162,9 +4165,9 @@ if (typeof module !== 'undefined' && module.exports) {
     clearTimeout(joinTimeout);
     joinTimeout = setTimeout(() => {
       if (peer === p && screen === 'lobby' && role === 'guest' && lobbyPhase === 'connecting' && !(conn && conn.open)) {
-        joinShowError('방 응답이 없어요', '코드를 확인하거나 잠시 후 다시 시도해 주세요.');
+        joinShowError('방 응답이 없어요', '코드를 확인하거나, 두 기기를 같은 와이파이에 연결해 다시 시도해 주세요.');
       }
-    }, 14000);
+    }, 12000);
     p.on('open', () => {
       if (peer !== p) return;
       if (role !== 'guest' || screen !== 'lobby') return;
@@ -4198,6 +4201,7 @@ if (typeof module !== 'undefined' && module.exports) {
         if (type === 'peer-unavailable') joinShowError('방을 찾을 수 없어요', `코드 ${code}의 방이 없어요. 코드를 다시 확인해 주세요.`);
         else if (type === 'network' || type === 'server-error' || type === 'socket-error' || type === 'socket-closed') joinShowError('연결하지 못했어요', '연결 서버에 닿지 못했어요. 인터넷 연결을 확인해 주세요.');
         else if (type === 'invalid-id') joinShowError('코드를 확인해 주세요', '방 코드를 다시 확인해 주세요.');
+        else if (type === 'webrtc') joinShowError('연결하지 못했어요', '두 기기 사이의 직접 연결에 실패했어요. 같은 와이파이에서 다시 시도해 주세요.');
       } else if (type === 'network' || type === 'server-error') {
         BMUI.toast('연결이 불안정해요', '네트워크를 확인해 주세요', 'bad');
       }
@@ -4219,7 +4223,12 @@ if (typeof module !== 'undefined' && module.exports) {
       if (screen === 'lobby' && lobbyPhase === 'connecting') return;
       guestConnectionLost('상대 퇴장', '호스트와의 연결이 끊겼어요', '방이 닫혔거나 네트워크 연결이 끊겼어요.');
     });
-    c.on('error', () => { /* close follows */ });
+    c.on('error', () => {
+      if (conn !== c || role !== 'guest') return;
+      if (screen === 'lobby' && lobbyPhase === 'connecting') {
+        joinShowError('연결하지 못했어요', '두 기기 사이의 직접 연결에 실패했어요. 같은 와이파이에서 다시 시도해 주세요.');
+      }
+    });
   }
 
   function joinShowError(title, message) {
