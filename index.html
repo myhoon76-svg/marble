@@ -2987,15 +2987,15 @@ if (typeof module !== 'undefined' && module.exports) {
 /* ==========================================================================
    Standalone web controller: 3 modes (online relay / solo AI / one-phone pass)
    Host is authoritative for online play. Guests send action intents.
-   v2.0 — Cloudflare Workers + KV HTTPS room relay (no WebRTC / no PeerJS).
+   v2.0.1 — Cloudflare Workers + KV HTTPS room relay (no WebRTC / no PeerJS).
+            기본 중계 서버 URL을 내장해 별도 설정 없이 바로 온라인 대전.
    ========================================================================== */
 (function () {
   'use strict';
 
-  // ▼▼ 배포한 Cloudflare Worker 주소를 여기에 넣으면 모든 기기에서 바로 연결돼요.
-  //    예: 'https://marble-relay.myhoon.workers.dev'
-  //    비워 두면 온라인 탭의 「중계 서버 URL 설정」에서 입력한 값(localStorage['bm_relay_url'])을 써요.
-  const DEFAULT_RELAY_URL = '';
+  // ▼▼ 기본 중계 서버(Cloudflare Worker) 주소 — 설정 없이 모든 기기에서 바로 연결돼요.
+  //    온라인 탭의 「중계 서버 URL 설정」에서 저장한 값(localStorage['bm_relay_url'])이 있으면 그 값이 우선해요.
+  const DEFAULT_RELAY_URL = 'https://marble-relay.myhoon76.workers.dev';
   const RELAY_STORAGE_KEY = 'bm_relay_url';
   const SESSION_KEY = 'bm_relay_session';
 
