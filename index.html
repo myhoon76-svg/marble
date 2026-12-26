@@ -1007,6 +1007,28 @@ h1, h2, h3, p, ul { margin-top: 0; }
 
 .lobby-sub-hint { font-family: 'Pretendard', sans-serif; font-size: 11px !important; line-height: 1.4 !important; color: #6a705f !important; margin-top: 2px !important; }
 
+/* ------------------------------ relay (중계 서버) ------------------------------ */
+.online-notice { font-family: 'Pretendard', sans-serif; font-size: 11.5px; line-height: 1.45; font-weight: 600; color: #684707; background: #fff0c9; border: 1px solid #d9b468; border-radius: 10px; padding: 8px 10px; word-break: keep-all; }
+.online-notice b { font-weight: 800; }
+.relay-setup { border: 1px solid #d8caae; border-radius: 11px; background: #f8f2e4; padding: 0 10px; }
+.relay-setup summary { cursor: pointer; list-style: none; min-height: 42px; display: flex; align-items: center; gap: 5px; font-family: 'Pretendard', sans-serif; font-size: 11.5px; font-weight: 800; color: #55594c; padding: 8px 0; }
+.relay-setup summary::-webkit-details-marker { display: none; }
+.relay-setup summary::before { content: '▸'; font-size: 11px; color: #8a7a55; }
+.relay-setup[open] summary::before { content: '▾'; }
+.relay-setup summary:focus-visible { outline: 3px solid #d4911d; outline-offset: 2px; border-radius: 8px; }
+.relay-row { display: flex; gap: 6px; margin-bottom: 6px; }
+.relay-input { flex: 1 1 auto; min-width: 0; height: 44px; border-radius: 10px; border: 1.5px solid #d2c3a5; background: #fffaf0; padding: 0 10px; font-family: 'Pretendard', sans-serif; font-size: 12px; font-weight: 700; color: #1f3a32; outline: none; -webkit-appearance: none; appearance: none; }
+.relay-input:focus { border-color: #b57c1b; box-shadow: 0 0 0 2px rgba(226, 163, 45, .3); }
+.relay-btn { flex: 0 0 auto; min-height: 44px; padding: 0 12px; border-radius: 10px; border: 1.5px solid #cdbb9a; background: linear-gradient(180deg, #fffdf7, #f2e9d5); box-shadow: 0 2px 0 #d4c5a9; font-family: 'Pretendard', sans-serif; font-size: 12px; font-weight: 800; color: #2c3026; cursor: pointer; white-space: nowrap; }
+.relay-btn:active { transform: translateY(1px); box-shadow: 0 1px 0 #d4c5a9; }
+.relay-btn:focus-visible { outline: 3px solid #d4911d; outline-offset: 2px; }
+.relay-hint { font-family: 'Pretendard', sans-serif; font-size: 10.5px; line-height: 1.4; color: #6a705f; margin: 0 0 9px; font-weight: 600; word-break: keep-all; }
+.relay-check { font-family: 'Pretendard', sans-serif; font-size: 11.5px; line-height: 1.4; font-weight: 800; border-radius: 9px; padding: 7px 9px; margin-bottom: 9px; word-break: keep-all; }
+.relay-check.tone-ok { color: #1d4d3e; background: #e2efd9; border: 1px solid #b9d4aa; }
+.relay-check.tone-warn { color: #684707; background: #fff0c9; border: 1px solid #d9b468; }
+.relay-check.tone-bad { color: #7e261c; background: #fbe2dc; border: 1px solid #dca79d; }
+.relay-check.tone-idle { color: #55594c; background: #f0eadb; border: 1px solid #d8caae; }
+
 </style>
 </head>
 <body>
@@ -2963,18 +2985,19 @@ if (typeof module !== 'undefined' && module.exports) {
 
 
 /* ==========================================================================
-   Standalone web controller: 3 modes (online P2P / solo AI / one-phone pass)
+   Standalone web controller: 3 modes (online relay / solo AI / one-phone pass)
    Host is authoritative for online play. Guests send action intents.
+   v2.0 — Cloudflare Workers + KV HTTPS room relay (no WebRTC / no PeerJS).
    ========================================================================== */
 (function () {
   'use strict';
 
-  const PEER_SRC = 'https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js';
-  const PEER_PREFIX = 'pickle-bm-';
-  const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  const PEER_CFG = {
-    iceServers: [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] }]
-  };
+  // ▼▼ 배포한 Cloudflare Worker 주소를 여기에 넣으면 모든 기기에서 바로 연결돼요.
+  //    예: 'https://marble-relay.myhoon.workers.dev'
+  //    비워 두면 온라인 탭의 「중계 서버 URL 설정」에서 입력한 값(localStorage['bm_relay_url'])을 써요.
+  const DEFAULT_RELAY_URL = '';
+  const RELAY_STORAGE_KEY = 'bm_relay_url';
+  const SESSION_KEY = 'bm_relay_session';
 
   const MODE_DEFS = [
     { key:'pass2', group:'multi', label:'2인 폰 돌리기', sub:'둘이서 한 판', count:2, ai:0 },
@@ -3007,27 +3030,38 @@ if (typeof module !== 'undefined' && module.exports) {
   let badgeTimer = null;
   let joinTimeout = null;
 
-  // network state
-  let peer = null;
-  let conn = null;
-  let hostConns = [];          // host: [{conn, seatIndex, playerId, open, name}]
+  // network state (Cloudflare relay)
   let roomCode = '';
+  let hostToken = '';
+  let guestToken = '';
   let lobbySeats = [null, null, null, null];
   let lobbyLength = 'quick';
   let lobbyPhase = 'idle';     // connecting | ready | error
   let lobbyError = null;
   let myLobbySeat = null;
   let connection = null;       // {text, tone}
-  let netActionQueue = [];
   let netStateQueue = [];
   let guestProcessing = false;
-  let peerLibState = 'loading';
+  let hostSeatPlayer = [null, null, null, null];  // host: seatIndex -> playerId (for disconnect handling)
+  let lastFx = [];
+  let pendingAcks = [];
+  let publishBusy = false;
+  let publishDirty = false;
+  let publishRetryTimer = null;
+  let lobbyPostBusy = false;
+  let lobbyWroteAt = 0;
+  let lastLobbyKey = '';
+  let pollTimer = null;
+  let pollBusy = false;
+  let pollGen = 0;
+  let pollFailCount = 0;
+  let relaySetupOpen = false;
+  let relayCheck = null;       // {tone, text}
 
   let joinName = '플레이어 2';
   let joinColor = PALETTE[1].hex;
   let joinCode = '';
   let initialRoomCode = '';
-  let initialInviteSeen = false;
 
   const homeSel = {
     tab: 'online',
@@ -3058,31 +3092,77 @@ if (typeof module !== 'undefined' && module.exports) {
     const hit = PALETTE.find(c => c.hex.toLowerCase() === String(v || '').toLowerCase());
     return hit ? hit.hex : null;
   }
-  function safeSend(c, msg) {
-    try { if (c && c.open) { c.send(msg); return true; } } catch (e) {}
-    return false;
+
+  /* ---------------- relay URL + fetch ---------------- */
+  function normalizeRelayUrl(v) {
+    let s = String(v == null ? '' : v).trim();
+    if (!s) return '';
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) s = 'https://' + s;
+    return s.replace(/\/+$/, '');
   }
-  function onlineLibError() {
-    if (typeof Peer !== 'undefined') { peerLibState = 'ready'; return ''; }
-    if (peerLibState === 'loading') return '온라인 연결 모듈을 준비하고 있어요. 잠시 후 다시 눌러 주세요.';
-    return '온라인 연결 모듈을 불러오지 못했어요. 인터넷 연결을 확인한 뒤 새로고침해 주세요.';
+  function getRelayUrl() {
+    try {
+      const saved = localStorage.getItem(RELAY_STORAGE_KEY);
+      if (saved && saved.trim()) return normalizeRelayUrl(saved);
+    } catch (e) {}
+    return normalizeRelayUrl(DEFAULT_RELAY_URL);
   }
-  function loadPeerLib() {
-    if (typeof Peer !== 'undefined') { peerLibState = 'ready'; return; }
-    peerLibState = 'loading';
-    const s = document.createElement('script');
-    s.src = PEER_SRC; s.async = true;
-    s.onload = () => {
-      peerLibState = (typeof Peer !== 'undefined') ? 'ready' : 'failed';
-      if (screen === 'home' && homeSel.tab === 'online' && peerLibState === 'ready') {
-        if (homeSel.onlineError && homeSel.onlineError.indexOf('준비하고') >= 0) { homeSel.onlineError = ''; renderHomeOverlay(); }
-      }
-    };
-    s.onerror = () => {
-      peerLibState = 'failed';
-      if (screen === 'home' && homeSel.tab === 'online') renderHomeOverlay();
-    };
-    document.head.appendChild(s);
+  function relayConfigured() { return !!getRelayUrl(); }
+
+  async function relayFetch(path, opts) {
+    const base = getRelayUrl();
+    if (!base) { const e = new Error('중계 서버 URL이 아직 설정되지 않았어요'); e.code = 'no_relay'; throw e; }
+    const o = opts || {};
+    const method = o.method || 'GET';
+    const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, o.timeout || 12000) : null;
+    let resp;
+    try {
+      const init = { method: method, cache: 'no-store' };
+      if (ctrl) init.signal = ctrl.signal;
+      if (o.keepalive) init.keepalive = true;
+      if (o.body != null) { init.headers = { 'Content-Type': 'application/json' }; init.body = JSON.stringify(o.body); }
+      resp = await fetch(base + path, init);
+    } catch (err) {
+      if (timer) clearTimeout(timer);
+      const e = new Error('network'); e.code = 'network'; throw e;
+    }
+    if (timer) clearTimeout(timer);
+    let data = null;
+    try { data = await resp.json(); } catch (e) { data = null; }
+    if (!data || typeof data !== 'object') {
+      data = { ok: false, error: '중계 서버 응답을 읽지 못했어요 (HTTP ' + resp.status + '). 주소를 확인해 주세요.' };
+    } else if (!resp.ok) {
+      data.ok = false;
+      if (!data.error) data.error = '중계 서버 오류가 났어요 (HTTP ' + resp.status + ')';
+    } else if (data.ok === undefined) {
+      data.ok = true;
+    }
+    data.status = resp.status;
+    return data;
+  }
+
+  /* ---------------- session restore (tab reload / app switch survival) ---------------- */
+  function saveSession() {
+    try {
+      sessionStorage.setItem(SESSION_KEY, JSON.stringify({
+        role: role, code: roomCode,
+        hostToken: hostToken || undefined, guestToken: guestToken || undefined,
+        seat: myLobbySeat != null ? myLobbySeat : undefined
+      }));
+    } catch (e) {}
+  }
+  function clearSession() { try { sessionStorage.removeItem(SESSION_KEY); } catch (e) {} }
+  function readSession() {
+    try {
+      const raw = sessionStorage.getItem(SESSION_KEY);
+      if (!raw) return null;
+      const s = JSON.parse(raw);
+      if (!s || !s.code) return null;
+      if (s.role === 'host' && s.hostToken) return s;
+      if (s.role === 'guest' && s.guestToken) return s;
+      return null;
+    } catch (e) { return null; }
   }
 
   /* ---------------- current view for BMUI ---------------- */
@@ -3190,14 +3270,34 @@ if (typeof module !== 'undefined' && module.exports) {
     return players;
   }
 
+  /* ---------------- relay setup (collapsible) ---------------- */
+  function relaySetupHtml() {
+    const cur = getRelayUrl();
+    const chk = relayCheck;
+    const status = chk && chk.text
+      ? `<div class="relay-check tone-${chk.tone || 'idle'}">${BMUI.esc(chk.text)}</div>` : '';
+    return `<details class="relay-setup"${relaySetupOpen ? ' open' : ''} data-relay-details>
+        <summary>중계 서버 URL 설정${cur ? '' : ' (미설정)'}</summary>
+        <div class="relay-row">
+          <input class="relay-input" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" data-home="relayUrl" value="${BMUI.esc(cur)}" placeholder="https://marble-relay.내이름.workers.dev" aria-label="중계 서버 URL">
+        </div>
+        <div class="relay-row">
+          <button type="button" class="relay-btn" data-relay-save>저장</button>
+          <button type="button" class="relay-btn" data-relay-test>연결 확인</button>
+        </div>
+        <p class="relay-hint">Cloudflare Worker 주소(workers.dev)를 넣으면 SKT·KT·LG U+ 어느 통신망에서도 같은 방으로 연결돼요.</p>
+        ${status}
+      </details>`;
+  }
+
   function homeOnlinePanel() {
     const invite = initialRoomCode && sanitizeCode(homeSel.onlineCode) === initialRoomCode;
-    const libAlert = peerLibState === 'failed' && !homeSel.onlineError
-      ? `<div class="online-alert">온라인 연결 모듈을 불러오지 못했어요. 인터넷 연결을 확인한 뒤 새로고침해 주세요. (AI 대결·한 폰 돌려하기는 바로 즐길 수 있어요.)</div>` : '';
+    const notice = relayConfigured() ? '' :
+      `<div class="online-notice"><b>중계 서버 URL이 아직 설정되지 않았어요</b> — 아래 「중계 서버 URL 설정」에서 Cloudflare Worker 주소를 입력해 주세요.</div>`;
     return `<div class="panel-head"><h3>${BMUI.svgIcon('globe')}온라인 방 만들기 / 입장</h3><p>각자 폰으로 실시간 대전! 방을 만들고 코드나 초대 링크를 카톡으로 공유하세요. 최대 4명까지 함께해요.</p></div>
       <div class="online-panel">
         ${invite ? `<div class="invite-banner">초대받은 방 코드 <b>${BMUI.esc(initialRoomCode)}</b> — 이름과 색을 정하고 <b>입장</b>을 눌러요!</div>` : ''}
-        ${homeSel.onlineError ? `<div class="online-alert">${BMUI.esc(homeSel.onlineError)}</div>` : libAlert}
+        ${homeSel.onlineError ? `<div class="online-alert">${BMUI.esc(homeSel.onlineError)}</div>` : notice}
         <div class="sp-row">
           <div class="sp-top">
             <span class="sp-token" style="background:${homeSel.onlineColor};color:${colorText(homeSel.onlineColor)}">1</span>
@@ -3212,7 +3312,8 @@ if (typeof module !== 'undefined' && module.exports) {
           <button type="button" class="opt teal code-go" data-online-join><span class="opt-main"><span class="opt-label">입장</span><span class="opt-hint">친구 방으로</span></span></button>
         </div>
         ${homeSel.codeError ? `<div class="field-error" id="codeError">${BMUI.esc(homeSel.codeError)}</div>` : ''}
-        <p class="online-steps">① 방 만들기 → ② 코드·링크를 카톡으로 공유 → ③ 각자 폰으로 입장! 호스트 폰이 게임을 진행해요.</p>
+        ${relaySetupHtml()}
+        <p class="online-steps">① 방 만들기 → ② 코드·링크를 카톡으로 공유 → ③ 각자 폰으로 입장! 와이파이·통신사가 달라도 되고, 잠깐 카톡을 봐도 이어져요.</p>
       </div>`;
   }
 
@@ -3324,6 +3425,53 @@ if (typeof module !== 'undefined' && module.exports) {
     });
   }
 
+  function commitRelayInput() {
+    const ov = BMUI.els.overlay;
+    const inp = ov ? ov.querySelector('[data-home="relayUrl"]') : null;
+    const raw = inp ? inp.value.trim() : '';
+    const next = normalizeRelayUrl(raw);
+    if (next && !/^https?:\/\/[^\s/]+/i.test(next)) {
+      homeSel.onlineError = '중계 서버 URL 형식이 올바르지 않아요. (예: https://marble-relay.내이름.workers.dev)';
+      renderHomeOverlay();
+      return { ok: false, url: '' };
+    }
+    try {
+      if (next) localStorage.setItem(RELAY_STORAGE_KEY, next); else localStorage.removeItem(RELAY_STORAGE_KEY);
+    } catch (e) {}
+    relayCheck = null;
+    homeSel.onlineError = '';
+    return { ok: true, url: next || normalizeRelayUrl(DEFAULT_RELAY_URL) };
+  }
+
+  function saveRelayFromHome() {
+    captureHomeInputs();
+    const res = commitRelayInput();
+    if (!res.ok) return;
+    if (res.url) { homeSel.onlineError = ''; BMUI.toast('중계 서버 URL 저장!', res.url, 'good'); }
+    else BMUI.toast('중계 서버 URL을 비웠어요', '아직 설정되지 않았어요', 'info');
+    relaySetupOpen = true;
+    renderHomeOverlay();
+  }
+
+  async function testRelayFromHome() {
+    captureHomeInputs();
+    const res = commitRelayInput();
+    if (!res.ok) return;
+    relaySetupOpen = true;
+    if (!res.url) { homeSel.onlineError = '중계 서버 URL이 아직 설정되지 않았어요'; renderHomeOverlay(); return; }
+    relayCheck = { tone: 'idle', text: '중계 서버를 확인하는 중…' };
+    renderHomeOverlay();
+    try {
+      const data = await relayFetch('/health', { timeout: 8000 });
+      if (data.ok && data.hasKv) relayCheck = { tone: 'ok', text: '중계 서버 정상 — KV 저장소 연결됨' };
+      else if (data.ok) relayCheck = { tone: 'warn', text: '중계 서버는 응답하지만 KV 바인딩(ROOMS)이 연결되지 않았어요' };
+      else relayCheck = { tone: 'bad', text: data.error || '중계 서버가 정상 응답하지 않아요' };
+    } catch (e) {
+      relayCheck = { tone: 'bad', text: '중계 서버에 닿지 못했어요. 주소와 인터넷 연결을 확인해 주세요.' };
+    }
+    if (screen === 'home' && homeSel.tab === 'online') renderHomeOverlay();
+  }
+
   function bindHome() {
     const ov = BMUI.els.overlay;
     if (!ov) return;
@@ -3355,7 +3503,18 @@ if (typeof module !== 'undefined' && module.exports) {
           if (e.key === 'Enter') { e.preventDefault(); captureHomeInputs(); guestJoinRoom(); }
         });
       }
+      if (inp.getAttribute('data-home') === 'relayUrl') {
+        inp.addEventListener('keydown', e => {
+          if (e.key === 'Enter') { e.preventDefault(); saveRelayFromHome(); }
+        });
+      }
     });
+    const det = ov.querySelector('[data-relay-details]');
+    if (det) det.addEventListener('toggle', () => { relaySetupOpen = det.open; });
+    const rs = ov.querySelector('[data-relay-save]');
+    if (rs) rs.addEventListener('click', () => saveRelayFromHome());
+    const rt = ov.querySelector('[data-relay-test]');
+    if (rt) rt.addEventListener('click', () => testRelayFromHome());
     ov.querySelectorAll('.swatch').forEach(btn => btn.addEventListener('click', () => {
       captureHomeInputs();
       const owner = btn.getAttribute('data-owner');
@@ -3485,21 +3644,39 @@ if (typeof module !== 'undefined' && module.exports) {
     if (isLocalGame()) { applyLocalGameAction(action, { isAI: false }); return; }
     if (role === 'host') { hostApplyAction(myPlayerId, action, {}); return; }
     if (role === 'guest') {
-      if (!conn || !conn.open) { BMUI.toast('연결이 끊겨 전송할 수 없어요', '', 'bad'); return; }
+      if (!guestToken || !roomCode) { BMUI.toast('연결이 끊겨 전송할 수 없어요', '', 'bad'); return; }
       waitingServer = true;
       updateView();
-      const sent = safeSend(conn, { type: 'action', baseSeq: state.seq, action: action });
-      if (!sent) { waitingServer = false; updateView(); BMUI.toast('전송에 실패했어요', '잠시 후 다시 시도해 주세요', 'bad'); return; }
       clearTimeout(waitingTimer);
-      waitingTimer = setTimeout(() => {
-        if (waitingServer && role === 'guest' && screen === 'game') {
-          waitingServer = false;
-          shownPendingSeq = -1;
-          updateView();
-          BMUI.toast('응답이 없어요', '잠시 후 다시 시도해 주세요', 'bad');
-          maybeShowPending();
+      const baseSeq = state.seq;
+      const pid = myPlayerId;
+      relayFetch('/rooms/' + encodeURIComponent(roomCode) + '/action', {
+        method: 'POST', timeout: 10000,
+        body: { guestToken: guestToken, playerId: pid, baseSeq: baseSeq, action: action }
+      }).then(data => {
+        if (role !== 'guest' || screen !== 'game') return;
+        if (!data.ok) {
+          waitingServer = false; clearTimeout(waitingTimer); updateView();
+          if (data.stale) { kickPoll(30); BMUI.toast('차례가 지났어요', '최신 화면으로 맞췄어요', 'info'); }
+          else BMUI.toast('전송하지 못했어요', data.error || '잠시 후 다시 시도해 주세요', 'bad');
+          return;
         }
-      }, 9000);
+        // 호스트가 반영할 때까지 빠르게 폴링
+        kickPoll(350);
+        waitingTimer = setTimeout(() => {
+          if (waitingServer && role === 'guest' && screen === 'game' && state && state.seq === baseSeq) {
+            waitingServer = false;
+            updateView();
+            BMUI.toast('응답이 없어요', '호스트 연결을 확인하고 있어요. 잠시 후 다시 시도해 주세요.', 'bad');
+            maybeShowPending();
+          }
+        }, 12000);
+      }).catch(() => {
+        if (role !== 'guest' || screen !== 'game') return;
+        waitingServer = false; clearTimeout(waitingTimer); updateView();
+        BMUI.toast('전송에 실패했어요', '인터넷 연결을 확인해 주세요', 'bad');
+        kickPoll(1200);
+      });
     }
   }
 
@@ -3557,12 +3734,43 @@ if (typeof module !== 'undefined' && module.exports) {
   }
 
   /* ======================================================================
-     HOST / GUEST NETWORK GAME LOOP
+     NETWORK GAME LOOP (host authoritative / relay)
      ====================================================================== */
-  function broadcastState(st, fx) {
-    for (const entry of hostConns) {
-      if (entry.open && entry.conn) safeSend(entry.conn, { type: 'state', state: st, fx: fx || [] });
-    }
+  function publishState() {
+    if (role !== 'host' || screen !== 'game' || !hostToken || !roomCode) return;
+    if (publishBusy) { publishDirty = true; return; }
+    publishBusy = true;
+    publishDirty = false;
+    (async () => {
+      let failed = false;
+      try {
+        while (true) {
+          publishDirty = false;
+          const acks = pendingAcks.splice(0);
+          const body = { hostToken: hostToken, state: state, fx: lastFx, ackActionIds: acks };
+          try {
+            const data = await relayFetch('/rooms/' + encodeURIComponent(roomCode) + '/state', { method: 'POST', body: body, timeout: 10000 });
+            if (!data.ok) throw new Error(data.error || 'state failed');
+          } catch (e) {
+            if (acks.length) pendingAcks = acks.concat(pendingAcks);
+            failed = true;
+            break;
+          }
+          if (!publishDirty) break;
+        }
+      } finally {
+        publishBusy = false;
+      }
+      if (failed) {
+        clearTimeout(publishRetryTimer);
+        publishRetryTimer = setTimeout(() => {
+          publishRetryTimer = null;
+          if (role === 'host' && screen === 'game') publishState();
+        }, 1800);
+      } else if (publishDirty) {
+        publishState();
+      }
+    })();
   }
 
   async function hostApplyAction(byPlayerId, action, meta) {
@@ -3574,9 +3782,15 @@ if (typeof module !== 'undefined' && module.exports) {
     updateView();
     const prev = state;
     const res = applyAction(prev, action);
-    if (res.invalid || res.state === prev) { fxBusy = false; updateView(); flushNetQueue(); return false; }
+    if (res.invalid || res.state === prev) {
+      fxBusy = false; updateView();
+      if (pendingAcks.length) publishState();   // 받은 행동은 버렸다고 알려 큐에서 지운다
+      flushNetQueue();
+      return false;
+    }
     state = res.state;
-    broadcastState(state, res.fx || []);
+    lastFx = Array.isArray(res.fx) ? res.fx.slice(0, 60) : [];
+    publishState();
     const toasts = await BMUI.playFx(res.fx, { speed: cur.ai ? aiSpeed(prev) : 1 });
     fxBusy = false;
     updateView();
@@ -3586,19 +3800,26 @@ if (typeof module !== 'undefined' && module.exports) {
     return true;
   }
 
+  // 방장: 폴링으로 받은 게스트 행동 큐 처리 (한 번에 하나씩, 나머지는 다음 폴링에)
   function flushNetQueue() {
-    if (role !== 'host' || screen !== 'game' || !state || state.over || fxBusy) return;
-    while (netActionQueue.length) {
-      const item = netActionQueue.shift();
-      const entry = item.entry, msg = item.msg;
-      if (!entry || entry.playerId == null) continue;
-      if (!msg || msg.type !== 'action') continue;
-      if (msg.baseSeq !== state.seq) continue;
-      const cur = current(state);
-      if (!cur || cur.id !== entry.playerId) continue;
-      hostApplyAction(entry.playerId, msg.action, { remote: true });
-      break;
+    if (role !== 'host' || screen !== 'game' || !state || fxBusy) return;
+    if (!netStateQueue.length) return;
+    const actions = netStateQueue.splice(0);
+    const cur = current(state);
+    let acked = false;
+    let applied = false;
+    for (const a of actions) {
+      if (!a || !a.id) continue;
+      const canApply = !state.over && cur && cur.id === a.playerId && !cur.ai && a.baseSeq === state.seq && a.action && typeof a.action === 'object';
+      pendingAcks.push(a.id);
+      acked = true;
+      if (canApply) {
+        applied = true;
+        hostApplyAction(a.playerId, a.action, { remote: true });
+        break;
+      }
     }
+    if (acked && !applied) publishState();
   }
 
   function afterStateSettledNetwork(prev) {
@@ -3606,7 +3827,12 @@ if (typeof module !== 'undefined' && module.exports) {
     if (state.over) { scheduleWinner(); return; }
     const cur = current(state);
     if (!cur) return;
-    if (role === 'host' && cur.ai) { maybeScheduleAI(); return; }
+    if (role === 'host') {
+      if (cur.ai) { maybeScheduleAI(); return; }
+      if (cur.id === myPlayerId) maybeShowPending();
+      else kickPoll(400);   // 게스트 차례 → 행동이 빨리 도착하도록 폴링 당김
+      return;
+    }
     if (cur.id === myPlayerId) maybeShowPending();
   }
 
@@ -3617,6 +3843,7 @@ if (typeof module !== 'undefined' && module.exports) {
     const prev = state;
     const incoming = msg.state;
     if (!incoming) return;
+    if (prev && Number(incoming.seq) <= Number(prev.seq)) return;
     fxBusy = true;
     updateView();
     const actor = prev ? current(prev) : null;
@@ -3687,53 +3914,235 @@ if (typeof module !== 'undefined' && module.exports) {
         } else if (role === 'host') {
           restartLobbyFromGame();
         } else if (role === 'guest') {
-          safeSend(conn, { type: 'rematch' });
-          BMUI.toast('한 판 더!', '호스트에게 재대전을 알렸어요', 'gold');
+          BMUI.toast('한 판 더!', '방장이 다시 시작하길 기다려요', 'gold');
+          kickPoll(500);
           updateView();
         }
       },
       onClose: () => { updateView(); }
     });
   }
-  function firstFreeColorFor(seats) {
-    for (const c of PALETTE) {
-      if (!seats.some(s => s && s.color.toLowerCase() === c.hex.toLowerCase())) return c.hex;
-    }
-    return PALETTE[0].hex;
-  }
   function restartLobbyFromGame() {
     if (role !== 'host') return;
-    clearTimeout(aiTimer); aiTimer = null; clearTimeout(badgeTimer);
-    const oldLength = state && state.length === 'classic' ? 'classic' : 'quick';
+    clearTimeout(aiTimer); aiTimer = null; clearTimeout(badgeTimer); badgeTimer = null;
+    clearTimeout(publishRetryTimer); publishRetryTimer = null;
+    const oldLength = (state && state.length === 'classic') ? 'classic' : (lobbyLength === 'classic' ? 'classic' : 'quick');
     const hostOld = lobbySeats[0] || { name: (homeSel.onlineName || '').trim() || '플레이어 1', color: paletteHex(homeSel.onlineColor) || PALETTE[0].hex };
     const newSeats = [null, null, null, null];
-    newSeats[0] = { name: hostOld.name, color: hostOld.color, ai: false, isHost: true, conn: null };
-    const kept = [];
-    let next = 1;
-    for (const entry of hostConns) {
-      if (!entry.open || !entry.conn || !entry.conn.open) continue;
-      if (next > 3) break;
-      const old = lobbySeats.find(s => s && s.conn === entry);
-      const nm = old ? old.name : (entry.name || `플레이어 ${next + 1}`);
-      const col = old ? old.color : firstFreeColorFor(newSeats);
-      entry.seatIndex = next;
-      entry.playerId = null;
-      entry.open = true;
-      newSeats[next] = { name: nm, color: col, ai: false, isHost: false, conn: entry };
-      kept.push(entry);
-      next++;
+    newSeats[0] = { name: hostOld.name, color: hostOld.color, ai: false, isHost: true };
+    for (let i = 1; i < 4; i++) {
+      const s = lobbySeats[i];
+      if (s && !s.ai) newSeats[i] = { name: s.name, color: s.color, ai: false, isHost: false };
     }
-    hostConns = kept;
     lobbySeats = newSeats;
     lobbyLength = oldLength;
     state = null; screen = 'lobby'; role = 'host'; gameKind = 'online';
     myPlayerId = null; fxBusy = false; waitingServer = false; disconnected = false; handoffFor = null;
-    shownPendingSeq = -1; winnerShownSeq = -1; netActionQueue = []; netStateQueue = [];
+    shownPendingSeq = -1; winnerShownSeq = -1; netStateQueue = []; pendingAcks = []; lastFx = [];
+    hostSeatPlayer = [null, null, null, null];
     connection = { text: '연결됨', tone: 'ok' }; lobbyPhase = 'ready'; lobbyError = null;
     BMUI.closeOverlay(); BMUI.clearConfetti(); BMUI.hideHandoff();
-    sendLobbyToAll();
     updateView();
     renderLobbyOverlay();
+    postRematch();
+    kickPoll(0);
+  }
+  async function postRematch() {
+    if (role !== 'host' || !hostToken) return;
+    lobbyPostBusy = true;
+    try {
+      const data = await relayFetch('/rooms/' + encodeURIComponent(roomCode) + '/rematch', {
+        method: 'POST', body: { hostToken: hostToken, seats: publicSeats(), length: lobbyLength }
+      });
+      if (data && data.ok && data.room && role === 'host') {
+        lobbySeats = normalizeSeats(data.room.seats);
+        lobbyLength = data.room.length === 'classic' ? 'classic' : 'quick';
+        lobbyWroteAt = Date.now();
+      }
+    } catch (e) {}
+    lobbyPostBusy = false;
+    if (role === 'host' && screen === 'lobby') renderLobbyIfChanged();
+    kickPoll(0);
+  }
+
+  /* ======================================================================
+     POLLING (read-only GET — 0 KV writes)
+     ====================================================================== */
+  function stopPolling() {
+    pollGen++;
+    clearTimeout(pollTimer); pollTimer = null;
+    pollBusy = false;
+  }
+  function kickPoll(delay) {
+    if (!role || screen === 'home' || !roomCode) return;
+    clearTimeout(pollTimer);
+    const gen = pollGen;
+    pollTimer = setTimeout(() => {
+      pollTimer = null;
+      if (gen === pollGen) pollOnce();
+    }, Math.max(0, delay == null ? 0 : delay));
+  }
+  function nextPollDelay() {
+    if (screen === 'lobby') return 1500;
+    if (role === 'guest') {
+      if (waitingServer) return 500;
+      const cur = state ? current(state) : null;
+      if (cur && cur.id === myPlayerId) return 2500;
+      return 1500;
+    }
+    const cur = state ? current(state) : null;
+    if (cur && !cur.ai && cur.id !== myPlayerId) return 900;
+    return 2000;
+  }
+
+  async function pollOnce() {
+    if (pollBusy || !role || screen === 'home' || !roomCode) return;
+    const gen = pollGen;
+    pollBusy = true;
+    try {
+      const tok = role === 'host' ? hostToken : guestToken;
+      const data = await relayFetch('/rooms/' + encodeURIComponent(roomCode) + '?token=' + encodeURIComponent(tok || ''), { timeout: 10000 });
+      if (gen !== pollGen) return;
+      if (!data.ok) {
+        if (data.status === 404 || data.status === 403 || data.status === 410) { onRoomGone(); return; }
+        throw new Error(data.error || 'relay');
+      }
+      if (pollFailCount > 0) {
+        pollFailCount = 0;
+        if (!disconnected) {
+          connection = { text: '연결됨', tone: 'ok' };
+          if (screen === 'lobby') renderLobbyIfChanged(); else if (screen === 'game') updateView();
+        }
+      }
+      if (!data.room) return;
+      if (role === 'host') hostApplyRoom(data.room, data.actions || []);
+      else guestApplyRoom(data.room);
+    } catch (e) {
+      if (gen !== pollGen) return;
+      pollFailCount++;
+      if (role && screen !== 'home' && !disconnected) {
+        connection = { text: pollFailCount >= 2 ? '재연결 중…' : '연결이 불안정해요', tone: 'warn' };
+        if (screen === 'lobby') renderLobbyIfChanged(); else if (screen === 'game') updateView();
+      }
+    } finally {
+      if (gen === pollGen) {
+        pollBusy = false;
+        if (role && screen !== 'home' && !pollTimer) kickPoll(nextPollDelay());
+      }
+    }
+  }
+
+  function onRoomGone() {
+    const wasHost = role === 'host';
+    const quietLobby = screen === 'lobby' && lobbyPhase === 'connecting';
+    if (role === 'guest' && !quietLobby) {
+      guestConnectionLost('상대 퇴장', '방이 닫혔어요', '호스트가 방을 닫았거나 방 시간이 끝났어요.');
+      return;
+    }
+    cleanupNetwork();
+    screen = 'home'; state = null; role = null; gameKind = 'local';
+    handoffFor = null; fxBusy = false; waitingServer = false; disconnected = false;
+    connection = null; myPlayerId = null; shownPendingSeq = -1; winnerShownSeq = -1;
+    BMUI.closeOverlay(); BMUI.clearConfetti(); BMUI.hideHandoff();
+    updateView();
+    openHome('online');
+    if (wasHost) BMUI.toast('방이 닫혔어요', '중계 서버에서 방을 찾을 수 없어요', 'bad');
+  }
+
+  /* ---------------- host side of poll ---------------- */
+  function hostApplyRoom(room, actions) {
+    if (!room || role !== 'host') return;
+    if (room.closed) { onRoomGone(); return; }
+    if (screen === 'lobby') { hostSyncLobbyFromRoom(room); return; }
+    if (screen !== 'game') return;
+    hostCheckGameSeats(room);
+    if (Array.isArray(actions) && actions.length) {
+      for (const a of actions) netStateQueue.push(a);
+      flushNetQueue();
+    }
+  }
+
+  function hostSyncLobbyFromRoom(room) {
+    if (lobbyPostBusy) return;
+    if (Date.now() - lobbyWroteAt < 800) return;
+    const nextSeats = normalizeSeats(room.seats);
+    const nextLen = room.length === 'classic' ? 'classic' : 'quick';
+    const curJson = JSON.stringify(publicSeats());
+    const nextJson = JSON.stringify(nextSeats.map(s => s ? { name: s.name, color: s.color, ai: !!s.ai, isHost: !!s.isHost } : null));
+    if (curJson === nextJson && nextLen === lobbyLength) return;
+    for (let i = 1; i < 4; i++) {
+      const before = lobbySeats[i], after = nextSeats[i];
+      if (!before && after && !after.ai) BMUI.toast('친구 입장!', `${after.name} 님이 방에 들어왔어요`, 'good');
+      if (before && !before.ai && (!after || after.ai)) BMUI.toast('친구 퇴장', `${before.name} 님이 방을 나갔어요`, 'info');
+    }
+    lobbySeats = nextSeats;
+    lobbyLength = nextLen;
+    renderLobbyIfChanged();
+  }
+
+  function hostCheckGameSeats(room) {
+    if (!state || !Array.isArray(room.seats)) return;
+    for (let i = 1; i < 4; i++) {
+      const local = lobbySeats[i];
+      const remote = room.seats[i];
+      const remoteHuman = !!(remote && !remote.ai);
+      if (local && !local.ai && !local.isHost && !remoteHuman) {
+        const pid = hostSeatPlayer[i];
+        const nm = local.name;
+        lobbySeats[i] = null;
+        hostSeatPlayer[i] = null;
+        if (pid != null) hostGuestLeftGame(pid, nm);
+      }
+    }
+  }
+
+  function hostGuestLeftGame(playerId, name) {
+    if (!state) return;
+    const p = playerById(state, playerId);
+    if (!p || p.ai) return;
+    if (!state.over && p.active) {
+      state = applyDisconnect(state, playerId);
+      const fx = [{ k: 'toast', tone: 'bad', title: '상대 퇴장', text: `${p.name} 님 연결이 끊겨 AI가 대신 플레이해요` }];
+      lastFx = fx;
+      publishState();
+      updateView();
+      BMUI.emitToasts(fx);
+      setHostTransientBadge('상대 퇴장', 'warn', 3500);
+      if (current(state) && current(state).ai) maybeScheduleAI(650);
+      if (state.over) scheduleWinner();
+    } else {
+      setHostTransientBadge('상대 퇴장', 'warn', 3500);
+    }
+  }
+
+  function setHostTransientBadge(text, tone, ms) {
+    clearTimeout(badgeTimer);
+    connection = { text: text, tone: tone };
+    updateView();
+    badgeTimer = setTimeout(() => {
+      if (role === 'host' && screen === 'game' && !disconnected) {
+        connection = { text: '연결됨', tone: 'ok' };
+        updateView();
+      }
+    }, ms || 3200);
+  }
+
+  /* ---------------- guest side of poll ---------------- */
+  function guestApplyRoom(room) {
+    if (!room || role !== 'guest') return;
+    if (room.closed) {
+      if (screen === 'lobby' && lobbyPhase === 'connecting') { onRoomGone(); return; }
+      guestConnectionLost('상대 퇴장', '호스트가 방을 닫았어요', '호스트가 방을 나갔어요.');
+      return;
+    }
+    if (room.phase === 'lobby') { applyGuestLobby(room); return; }
+    if (room.phase !== 'playing' || !room.state) return;
+    if (screen === 'lobby') { guestStartGame(room); return; }
+    if (screen !== 'game') return;
+    if (!state || Number(room.state.seq) > Number(state.seq)) {
+      netStateQueue.push({ state: room.state, fx: (room.fxSeq === room.state.seq) ? (room.fx || []) : [] });
+      processGuestQueue();
+    }
   }
 
   /* ======================================================================
@@ -3750,15 +4159,6 @@ if (typeof module !== 'undefined' && module.exports) {
   function firstFreeColor(excludeSeat) {
     for (const c of PALETTE) if (!colorUsed(c.hex, excludeSeat)) return c.hex;
     return PALETTE[0].hex;
-  }
-  function sendLobbyToAll() {
-    if (role !== 'host') return;
-    const payload = publicSeats();
-    for (const entry of hostConns) {
-      if (entry.open && entry.conn && entry.seatIndex != null) {
-        safeSend(entry.conn, { type: 'lobby', roomCode: roomCode, seats: payload, length: lobbyLength, yourSeat: entry.seatIndex });
-      }
-    }
   }
   function connBadgeHtml(c) {
     if (!c || !c.text) return '';
@@ -3812,15 +4212,29 @@ if (typeof module !== 'undefined' && module.exports) {
     return html;
   }
 
+  function lobbyViewKey() {
+    return JSON.stringify([
+      role, lobbyPhase, roomCode, lobbySeats, lobbyLength, myLobbySeat,
+      connection && connection.text, connection && connection.tone,
+      lobbyError && lobbyError.title, lobbyError && lobbyError.message
+    ]);
+  }
+  function renderLobbyIfChanged() {
+    if (screen !== 'lobby') return;
+    if (lobbyViewKey() === lastLobbyKey) return;
+    renderLobbyOverlay();
+  }
+
   function renderLobbyOverlay() {
     if (screen !== 'lobby') return;
+    lastLobbyKey = lobbyViewKey();
     let inner = '';
     if (lobbyPhase === 'connecting') {
       const isHost = role === 'host';
       inner = `<div class="lobby-top"><span class="lobby-tag">${isHost ? '온라인 방 만들기' : '온라인 방 입장'}</span>${connBadgeHtml(connection || { text: '연결 중…', tone: 'idle' })}</div>
         <div class="lobby-connecting"><span class="spinner" aria-hidden="true"></span><h2>${isHost ? '방을 만드는 중…' : '방에 입장하는 중…'}</h2>
         <p>${isHost ? '잠시만 기다려 주세요. 4자리 방 코드를 준비하고 있어요.' : `코드 <b class="lobby-hint-code">${BMUI.esc(joinCode || roomCode || '····')}</b> 방을 찾고 있어요.`}</p>
-        <p class="lobby-sub-hint">${isHost ? '방이 열리면 초대 코드와 링크가 나타나요.' : '연결이 잘 안 되면 두 기기를 같은 와이파이에 연결해 보세요.'}</p></div>
+        <p class="lobby-sub-hint">${isHost ? '방이 열리면 초대 코드와 링크가 나타나요.' : '중계 서버를 통해 가입하고 있어요. 잠시만 기다려 주세요.'}</p></div>
         <div class="lobby-bottom"><button type="button" class="opt skip" data-lobby-home><span class="opt-main"><span class="opt-label">취소</span></span></button></div>`;
     } else if (lobbyPhase === 'error') {
       const err = lobbyError || { title: '연결할 수 없어요', message: '잠시 후 다시 시도해 주세요.' };
@@ -3894,8 +4308,11 @@ if (typeof module !== 'undefined' && module.exports) {
     on('[data-remove-ai]', e => removeAiSeat(Number(e.currentTarget.getAttribute('data-remove-ai'))));
     on('[data-lobby-length]', e => {
       if (role !== 'host') return;
-      lobbyLength = e.currentTarget.getAttribute('data-lobby-length') === 'classic' ? 'classic' : 'quick';
-      sendLobbyToAll(); renderLobbyOverlay();
+      const next = e.currentTarget.getAttribute('data-lobby-length') === 'classic' ? 'classic' : 'quick';
+      if (next === lobbyLength) return;
+      lobbyLength = next;
+      renderLobbyOverlay();
+      postLobbyUpdate(lobbySeats, lobbyLength);
     });
     on('[data-lobby-start]', () => startOnlineGame());
     on('[data-lobby-leave]', () => leaveRoomAndHome());
@@ -3903,356 +4320,180 @@ if (typeof module !== 'undefined' && module.exports) {
     on('[data-lobby-retry]', () => retryLobby());
   }
 
+  async function postLobbyUpdate(nextSeats, nextLength) {
+    if (role !== 'host' || !hostToken || screen !== 'lobby' || !roomCode) return;
+    lobbyPostBusy = true;
+    const seatsPayload = nextSeats.map(s => s ? { name: s.name, color: s.color, ai: !!s.ai, isHost: !!s.isHost } : null);
+    try {
+      const data = await relayFetch('/rooms/' + encodeURIComponent(roomCode) + '/lobby', {
+        method: 'POST', body: { hostToken: hostToken, seats: seatsPayload, length: nextLength }
+      });
+      if (role !== 'host') return;
+      if (!data.ok) {
+        BMUI.toast('설정을 바꾸지 못했어요', data.error || '잠시 후 다시 시도해 주세요', 'bad');
+        lobbyPostBusy = false;
+        lobbyWroteAt = 0;
+        kickPoll(0);
+        return;
+      }
+      if (data.room) {
+        lobbySeats = normalizeSeats(data.room.seats);
+        lobbyLength = data.room.length === 'classic' ? 'classic' : 'quick';
+        lobbyWroteAt = Date.now();
+      }
+    } catch (e) {
+      if (role === 'host') {
+        BMUI.toast('연결하지 못했어요', '인터넷 연결을 확인해 주세요', 'bad');
+        lobbyPostBusy = false;
+        lobbyWroteAt = 0;
+        kickPoll(0);
+        return;
+      }
+    }
+    lobbyPostBusy = false;
+    if (role === 'host' && screen === 'lobby') renderLobbyIfChanged();
+  }
+
   function addAiSeat() {
     if (role !== 'host' || screen !== 'lobby' || lobbyPhase !== 'ready') return;
+    if (lobbyPostBusy) return;
     const idx = firstFreeSeatIndex();
     if (idx < 0) { BMUI.toast('자리가 가득 찼어요', '최대 4명까지 함께해요', 'bad'); return; }
     let n = 1;
     while (lobbySeats.some(s => s && s.ai && s.name === `AI ${n}`)) n++;
-    lobbySeats[idx] = { name: `AI ${n}`, color: firstFreeColor(idx), ai: true, isHost: false, conn: null };
-    sendLobbyToAll();
+    const next = lobbySeats.slice();
+    next[idx] = { name: `AI ${n}`, color: firstFreeColor(idx), ai: true, isHost: false };
+    lobbySeats = next;
     renderLobbyOverlay();
+    postLobbyUpdate(lobbySeats, lobbyLength);
   }
   function removeAiSeat(idx) {
     if (role !== 'host' || screen !== 'lobby' || lobbyPhase !== 'ready') return;
+    if (lobbyPostBusy) return;
     if (!lobbySeats[idx] || !lobbySeats[idx].ai) return;
-    lobbySeats[idx] = null;
-    sendLobbyToAll();
+    const next = lobbySeats.slice();
+    next[idx] = null;
+    lobbySeats = next;
     renderLobbyOverlay();
+    postLobbyUpdate(lobbySeats, lobbyLength);
   }
 
-  function startOnlineGame() {
+  async function startOnlineGame() {
     if (role !== 'host' || screen !== 'lobby' || lobbyPhase !== 'ready') return;
+    if (lobbyPostBusy) return;
     const occupied = [];
     for (let i = 0; i < 4; i++) if (lobbySeats[i]) occupied.push({ seat: lobbySeats[i], seatIndex: i });
     if (occupied.length < 2) return;
     const players = occupied.map(o => ({ name: o.seat.name, color: o.seat.color, ai: !!o.seat.ai }));
     const st = createState({ players: players, length: lobbyLength, modeKey: 'online' });
-    myPlayerId = occupied.findIndex(o => o.seat.isHost);
-    for (const entry of hostConns) {
-      if (!entry.open) { entry.playerId = null; continue; }
-      const slot = occupied.find(o => o.seat.conn === entry);
-      entry.playerId = slot ? occupied.indexOf(slot) : null;
+    const map = [null, null, null, null];
+    hostSeatPlayer = [null, null, null, null];
+    let hostPid = 0;
+    occupied.forEach((o, pid) => {
+      map[o.seatIndex] = pid;
+      hostSeatPlayer[o.seatIndex] = pid;
+      if (o.seat.isHost) hostPid = pid;
+    });
+    lobbyPostBusy = true;
+    let data;
+    try {
+      data = await relayFetch('/rooms/' + encodeURIComponent(roomCode) + '/start', {
+        method: 'POST', body: { hostToken: hostToken, state: st, playerSeatMap: map }
+      });
+    } catch (e) {
+      data = { ok: false, error: '중계 서버에 닿지 못했어요. 인터넷 연결을 확인해 주세요.' };
     }
+    lobbyPostBusy = false;
+    if (role !== 'host' || screen !== 'lobby') return;
+    if (!data.ok) {
+      BMUI.toast('게임을 시작하지 못했어요', data.error || '잠시 후 다시 시도해 주세요', 'bad');
+      kickPoll(0);
+      return;
+    }
+    myPlayerId = hostPid;
     state = st; screen = 'game'; gameKind = 'online'; role = 'host';
     fxBusy = false; waitingServer = false; disconnected = false; handoffFor = null;
-    shownPendingSeq = -1; winnerShownSeq = -1; netActionQueue = []; netStateQueue = [];
+    shownPendingSeq = -1; winnerShownSeq = -1; netStateQueue = []; pendingAcks = []; lastFx = [];
     connection = { text: '연결됨', tone: 'ok' };
-    for (const entry of hostConns) {
-      if (entry.open && entry.playerId != null) safeSend(entry.conn, { type: 'start', state: st, fx: [], yourId: entry.playerId });
-    }
     BMUI.closeOverlay(); BMUI.clearConfetti(); BMUI.hideHandoff();
     updateView();
     BMUI.Sfx.play('start');
     BMUI.toast('온라인 게임 시작!', `${players.length}명이 함께해요`, 'gold');
+    kickPoll(400);
     afterStateSettledNetwork(null);
   }
 
   /* ======================================================================
-     PEERJS: HOST CREATE ROOM
+     RELAY: HOST CREATE ROOM
      ====================================================================== */
-  function makeRoomCode() {
-    let c = '';
-    for (let i = 0; i < 4; i++) c += ROOM_ALPHABET[Math.floor(Math.random() * ROOM_ALPHABET.length)];
-    return c;
+  function ensureRelayForHome() {
+    const url = getRelayUrl();
+    if (url) return true;
+    homeSel.onlineError = '중계 서버 URL이 아직 설정되지 않았어요';
+    relaySetupOpen = true;
+    renderHomeOverlay();
+    return false;
   }
 
   function hostCreateRoom() {
-    const libErr = onlineLibError();
-    if (libErr) { homeSel.onlineError = libErr; renderHomeOverlay(); return; }
+    if (!ensureRelayForHome()) return;
     startHostLobby();
   }
 
-  function startHostLobby() {
+  function lobbyShowError(title, message) {
+    lobbyPhase = 'error';
+    lobbyError = { title: title, message: message };
+    connection = { text: '연결 끊김', tone: 'bad' };
+    if (screen === 'lobby') renderLobbyOverlay();
+  }
+
+  async function startHostLobby() {
     cleanupNetwork();
     clearTimeout(aiTimer); aiTimer = null; clearTimeout(badgeTimer); badgeTimer = null;
     screen = 'lobby'; role = 'host'; gameKind = 'online'; state = null; handoffFor = null; myPlayerId = null;
     fxBusy = false; waitingServer = false; disconnected = false; disconnectNoticeShown = false;
-    shownPendingSeq = -1; winnerShownSeq = -1; netActionQueue = []; netStateQueue = [];
+    shownPendingSeq = -1; winnerShownSeq = -1; netStateQueue = []; guestProcessing = false;
     const hostName = (homeSel.onlineName || '').trim().slice(0, 12) || '플레이어 1';
     const hostColor = paletteHex(homeSel.onlineColor) || PALETTE[0].hex;
     lobbySeats = [null, null, null, null];
-    lobbySeats[0] = { name: hostName, color: hostColor, ai: false, isHost: true, conn: null };
+    lobbySeats[0] = { name: hostName, color: hostColor, ai: false, isHost: true };
     lobbyLength = 'quick';
-    lobbyPhase = 'connecting'; lobbyError = null; roomCode = ''; myLobbySeat = 0;
+    lobbyPhase = 'connecting'; lobbyError = null; roomCode = ''; hostToken = ''; guestToken = ''; myLobbySeat = 0;
     connection = { text: '연결 중…', tone: 'idle' };
     updateView();
     renderLobbyOverlay();
-    createHostPeer(0);
-  }
-
-  function createHostPeer(attempt) {
-    if (role !== 'host' || screen !== 'lobby') return;
-    const code = makeRoomCode();
-    roomCode = code;
-    let p;
-    try { p = new Peer(PEER_PREFIX + code, { debug: 1, config: PEER_CFG }); }
-    catch (e) {
-      lobbyPhase = 'error'; lobbyError = { title: '방을 만들지 못했어요', message: '온라인 연결을 시작하지 못했어요. 잠시 후 다시 시도해 주세요.' };
-      connection = { text: '연결 끊김', tone: 'bad' };
+    try {
+      const data = await relayFetch('/rooms', { method: 'POST', body: { hostName: hostName, hostColor: hostColor, length: 'quick' } });
+      if (role !== 'host' || screen !== 'lobby') return;
+      if (!data.ok) {
+        if (data.error && data.error.indexOf('KV 바인딩') >= 0) lobbyShowError('중계 서버 설정이 필요해요', data.error);
+        else lobbyShowError('방을 만들지 못했어요', data.error || '중계 서버에 연결하지 못했어요. 잠시 후 다시 시도해 주세요.');
+        return;
+      }
+      roomCode = data.code; hostToken = data.hostToken;
+      lobbySeats = normalizeSeats(data.room && data.room.seats);
+      lobbyLength = data.room && data.room.length === 'classic' ? 'classic' : 'quick';
+      lobbyPhase = 'ready'; lobbyError = null;
+      connection = { text: '연결됨', tone: 'ok' };
+      saveSession();
       renderLobbyOverlay();
-      return;
+      kickPoll(300);
+    } catch (e) {
+      if (role !== 'host' || screen !== 'lobby') return;
+      if (e && e.code === 'no_relay') lobbyShowError('중계 서버가 필요해요', '중계 서버 URL이 아직 설정되지 않았어요');
+      else lobbyShowError('방을 만들지 못했어요', '중계 서버에 닿지 못했어요. 인터넷 연결을 확인하고 다시 시도해 주세요.');
     }
-    peer = p;
-    let opened = false;
-    p.on('open', () => {
-      if (peer !== p) return;
-      opened = true;
-      if (screen === 'lobby' && role === 'host') {
-        lobbyPhase = 'ready'; lobbyError = null;
-        connection = { text: '연결됨', tone: 'ok' };
-        renderLobbyOverlay();
-      } else if (screen === 'game' && role === 'host') {
-        connection = { text: '연결됨', tone: 'ok' };
-        updateView();
-      }
-    });
-    p.on('connection', c => {
-      if (peer !== p) return;
-      handleHostConn(c);
-    });
-    p.on('disconnected', () => {
-      if (peer !== p) return;
-      connection = { text: '재연결 중…', tone: 'warn' };
-      if (screen === 'lobby' && role === 'host') renderLobbyOverlay();
-      else if (screen === 'game') updateView();
-      try { p.reconnect(); } catch (e) {}
-    });
-    p.on('error', err => {
-      if (peer !== p) return;
-      const type = err && err.type;
-      if (type === 'unavailable-id' && !opened && attempt < 4) {
-        try { p.destroy(); } catch (e) {}
-        if (peer === p) peer = null;
-        createHostPeer(attempt + 1);
-        return;
-      }
-      if (!opened && (type === 'unavailable-id' || type === 'network' || type === 'server-error' || type === 'socket-error' || type === 'socket-closed' || type === 'webrtc')) {
-        try { p.destroy(); } catch (e) {}
-        if (peer === p) peer = null;
-        if (screen === 'lobby' && role === 'host') {
-          lobbyPhase = 'error';
-          lobbyError = { title: '방을 만들지 못했어요', message: '연결 서버에 닿지 못했어요. 인터넷 연결을 확인하고 다시 시도해 주세요.' };
-          connection = { text: '연결 끊김', tone: 'bad' };
-          renderLobbyOverlay();
-        }
-      } else if (opened) {
-        BMUI.toast('연결이 불안정해요', '네트워크를 확인해 주세요', 'bad');
-      }
-    });
-  }
-
-  function handleHostConn(c) {
-    const entry = { conn: c, seatIndex: null, playerId: null, open: false, name: '' };
-    c.on('open', () => { entry.open = true; });
-    c.on('data', msg => {
-      if (!msg || typeof msg !== 'object') return;
-      if (entry.seatIndex === null) {
-        if (msg.type !== 'hello') return;
-        if (screen !== 'lobby' || role !== 'host' || lobbyPhase !== 'ready') {
-          safeSend(c, { type: 'error', message: '이미 게임이 시작됐거나 준비 중인 방이에요' });
-          setTimeout(() => { try { c.close(); } catch (e) {} }, 250);
-          return;
-        }
-        const free = firstFreeSeatIndex();
-        if (free < 0) {
-          safeSend(c, { type: 'error', message: '방이 가득 찼어요 (최대 4명)' });
-          setTimeout(() => { try { c.close(); } catch (e) {} }, 250);
-          return;
-        }
-        const name = String(msg.name || '').trim().slice(0, 12) || `플레이어 ${occupiedCount() + 1}`;
-        let color = paletteHex(msg.color);
-        if (!color || colorUsed(color, free)) color = firstFreeColor(free);
-        entry.seatIndex = free; entry.name = name; entry.open = true;
-        lobbySeats[free] = { name: name, color: color, ai: false, isHost: false, conn: entry };
-        hostConns.push(entry);
-        sendLobbyToAll();
-        renderLobbyOverlay();
-        BMUI.toast('친구 입장!', `${name} 님이 방에 들어왔어요`, 'good');
-        return;
-      }
-      if (msg.type === 'action') {
-        if (screen === 'game' && role === 'host') { netActionQueue.push({ entry: entry, msg: msg }); flushNetQueue(); }
-      } else if (msg.type === 'rematch') {
-        if (screen === 'game' && role === 'host') BMUI.toast('한 판 더!', `${entry.name || '친구'} 님이 재대전을 기다려요`, 'gold');
-      }
-    });
-    c.on('close', () => handleGuestConnClosed(entry));
-    c.on('error', () => { /* close handler follows */ });
-  }
-
-  function handleGuestConnClosed(entry) {
-    if (role !== 'host') return;
-    const wasOpen = entry.open;
-    entry.open = false;
-    if (screen === 'lobby') {
-      let removed = false;
-      if (entry.seatIndex != null && lobbySeats[entry.seatIndex] && lobbySeats[entry.seatIndex].conn === entry) {
-        lobbySeats[entry.seatIndex] = null; removed = true;
-      }
-      hostConns = hostConns.filter(e => e !== entry);
-      if (removed || wasOpen) {
-        sendLobbyToAll(); renderLobbyOverlay();
-        BMUI.toast('친구 퇴장', `${entry.name || '친구'} 님이 방을 나갔어요`, 'info');
-      }
-      return;
-    }
-    if (screen === 'game') {
-      hostConns = hostConns.filter(e => e !== entry);
-      if (!state || state.over || entry.playerId == null) return;
-      const p = playerById(state, entry.playerId);
-      if (p && p.active && !p.ai) {
-        state = applyDisconnect(state, entry.playerId);
-        const fx = [{ k: 'toast', tone: 'bad', title: '상대 퇴장', text: `${p.name} 님 연결이 끊겨 AI가 대신 플레이해요` }];
-        broadcastState(state, fx);
-        updateView();
-        BMUI.emitToasts(fx);
-        setHostTransientBadge('상대 퇴장', 'warn', 3500);
-        if (current(state) && current(state).ai) maybeScheduleAI(650);
-        if (state.over) scheduleWinner();
-      } else {
-        setHostTransientBadge('상대 퇴장', 'warn', 3500);
-      }
-    }
-  }
-  function setHostTransientBadge(text, tone, ms) {
-    clearTimeout(badgeTimer);
-    connection = { text: text, tone: tone };
-    updateView();
-    badgeTimer = setTimeout(() => {
-      if (role === 'host' && screen === 'game' && !disconnected) {
-        connection = { text: '연결됨', tone: 'ok' };
-        updateView();
-      }
-    }, ms || 3200);
   }
 
   /* ======================================================================
-     PEERJS: GUEST JOIN ROOM
+     RELAY: GUEST JOIN ROOM
      ====================================================================== */
-  function guestJoinRoom() {
-    const code = sanitizeCode(homeSel.onlineCode);
-    if (code.length !== 4) {
-      homeSel.codeError = '4자리 영문·숫자 코드를 입력해 주세요.';
-      renderHomeOverlay();
-      const inp = BMUI.els.overlay.querySelector('[data-home="onlineCode"]');
-      if (inp) { try { inp.focus(); } catch (e) {} }
-      return;
-    }
-    const libErr = onlineLibError();
-    if (libErr) { homeSel.onlineError = libErr; renderHomeOverlay(); return; }
-    cleanupNetwork();
-    clearTimeout(aiTimer); aiTimer = null; clearTimeout(badgeTimer);
-    BMUI.hideHandoff();
-    screen = 'lobby'; role = 'guest'; gameKind = 'online'; state = null; handoffFor = null; myPlayerId = null;
-    fxBusy = false; waitingServer = false; disconnected = false; disconnectNoticeShown = false;
-    shownPendingSeq = -1; winnerShownSeq = -1; netActionQueue = []; netStateQueue = []; guestProcessing = false;
-    joinName = (homeSel.onlineName || '').trim().slice(0, 12) || '플레이어 2';
-    joinColor = paletteHex(homeSel.onlineColor) || PALETTE[1].hex;
-    joinCode = code; roomCode = code;
-    lobbySeats = [null, null, null, null]; lobbyLength = 'quick';
-    lobbyPhase = 'connecting'; lobbyError = null; myLobbySeat = null;
-    connection = { text: '연결 중…', tone: 'idle' };
-    updateView();
-    renderLobbyOverlay();
-    let p;
-    try { p = new Peer({ debug: 1, config: PEER_CFG }); }
-    catch (e) {
-      joinShowError('입장할 수 없어요', '온라인 연결을 시작하지 못했어요. 잠시 후 다시 시도해 주세요.');
-      return;
-    }
-    peer = p;
-    clearTimeout(joinTimeout);
-    joinTimeout = setTimeout(() => {
-      if (peer === p && screen === 'lobby' && role === 'guest' && lobbyPhase === 'connecting' && !(conn && conn.open)) {
-        joinShowError('방 응답이 없어요', '코드를 확인하거나, 두 기기를 같은 와이파이에 연결해 다시 시도해 주세요.');
-      }
-    }, 12000);
-    p.on('open', () => {
-      if (peer !== p) return;
-      if (role !== 'guest' || screen !== 'lobby') return;
-      if (conn) {
-        if (lobbyPhase === 'ready') {
-          connection = { text: '연결됨', tone: 'ok' };
-          if (screen === 'lobby') renderLobbyOverlay();
-          else if (screen === 'game') updateView();
-        }
-        return;
-      }
-      let c;
-      try { c = p.connect(PEER_PREFIX + code, { reliable: true, serialization: 'json' }); }
-      catch (e) { joinShowError('입장할 수 없어요', '방에 연결하지 못했어요.'); return; }
-      conn = c;
-      bindGuestConn(c);
-    });
-    p.on('disconnected', () => {
-      if (peer !== p) return;
-      connection = { text: '재연결 중…', tone: 'warn' };
-      if (screen === 'lobby' && role === 'guest') renderLobbyOverlay();
-      else if (screen === 'game' && role === 'guest') updateView();
-      try { p.reconnect(); } catch (e) {}
-    });
-    p.on('error', err => {
-      if (peer !== p) return;
-      const type = err && err.type;
-      if (role !== 'guest') return;
-      const connecting = lobbyPhase === 'connecting' && screen === 'lobby';
-      if (connecting) {
-        if (type === 'peer-unavailable') joinShowError('방을 찾을 수 없어요', `코드 ${code}의 방이 없어요. 코드를 다시 확인해 주세요.`);
-        else if (type === 'network' || type === 'server-error' || type === 'socket-error' || type === 'socket-closed') joinShowError('연결하지 못했어요', '연결 서버에 닿지 못했어요. 인터넷 연결을 확인해 주세요.');
-        else if (type === 'invalid-id') joinShowError('코드를 확인해 주세요', '방 코드를 다시 확인해 주세요.');
-        else if (type === 'webrtc') joinShowError('연결하지 못했어요', '두 기기 사이의 직접 연결에 실패했어요. 같은 와이파이에서 다시 시도해 주세요.');
-      } else if (type === 'network' || type === 'server-error') {
-        BMUI.toast('연결이 불안정해요', '네트워크를 확인해 주세요', 'bad');
-      }
-    });
-  }
-
-  function bindGuestConn(c) {
-    let everOpen = false;
-    c.on('open', () => {
-      if (conn !== c || role !== 'guest') return;
-      everOpen = true;
-      safeSend(c, { type: 'hello', name: joinName, color: joinColor });
-    });
-    c.on('data', msg => { if (conn === c && role === 'guest') handleGuestData(msg); });
-    c.on('close', () => {
-      if (conn !== c || role !== 'guest' || disconnected) return;
-      // A failed first connect (room not found / full / rejected) is reported by peer error or the host's error message.
-      if (!everOpen) return;
-      if (screen === 'lobby' && lobbyPhase === 'connecting') return;
-      guestConnectionLost('상대 퇴장', '호스트와의 연결이 끊겼어요', '방이 닫혔거나 네트워크 연결이 끊겼어요.');
-    });
-    c.on('error', () => {
-      if (conn !== c || role !== 'guest') return;
-      if (screen === 'lobby' && lobbyPhase === 'connecting') {
-        joinShowError('연결하지 못했어요', '두 기기 사이의 직접 연결에 실패했어요. 같은 와이파이에서 다시 시도해 주세요.');
-      }
-    });
-  }
-
   function joinShowError(title, message) {
     clearTimeout(joinTimeout);
     lobbyPhase = 'error';
     lobbyError = { title: title, message: message };
     connection = { text: '연결 끊김', tone: 'bad' };
     if (screen === 'lobby' && role === 'guest') renderLobbyOverlay();
-  }
-
-  function handleGuestData(msg) {
-    if (!msg || typeof msg !== 'object') return;
-    if (msg.type === 'lobby') { applyGuestLobby(msg); return; }
-    if (msg.type === 'start') { guestStartGame(msg); return; }
-    if (msg.type === 'state') {
-      if (screen === 'game' && role === 'guest' && !disconnected) {
-        netStateQueue.push(msg);
-        processGuestQueue();
-      }
-      return;
-    }
-    if (msg.type === 'error') { joinShowError('입장할 수 없어요', msg.message || '방에 들어가지 못했어요.'); return; }
-    if (msg.type === 'end') { guestConnectionLost('상대 퇴장', '호스트가 방을 닫았어요', msg.message || '호스트가 방을 나갔어요.'); return; }
-    if (msg.type === 'notice') { BMUI.toast('알림', msg.text || '', msg.tone || 'info'); }
   }
 
   function normalizeSeats(arr) {
@@ -4266,19 +4507,18 @@ if (typeof module !== 'undefined' && module.exports) {
     return out;
   }
 
-  function applyGuestLobby(msg) {
+  function applyGuestLobby(room) {
     clearTimeout(joinTimeout);
     role = 'guest'; gameKind = 'online';
-    roomCode = msg.roomCode || joinCode || roomCode;
+    roomCode = room.code || joinCode || roomCode;
     joinCode = roomCode;
-    lobbySeats = normalizeSeats(msg.seats);
-    lobbyLength = msg.length === 'classic' ? 'classic' : 'quick';
-    myLobbySeat = Number.isInteger(msg.yourSeat) ? msg.yourSeat : myLobbySeat;
+    lobbySeats = normalizeSeats(room.seats);
+    lobbyLength = room.length === 'classic' ? 'classic' : 'quick';
     lobbyPhase = 'ready'; lobbyError = null;
     connection = { text: '연결됨', tone: 'ok' };
     disconnected = false; disconnectNoticeShown = false;
     if (screen !== 'lobby') {
-      // rematch lobby coming back from a finished game
+      // 재대전 등으로 대기실로 돌아옴
       clearTimeout(aiTimer); aiTimer = null; clearTimeout(waitingTimer);
       screen = 'lobby'; state = null; fxBusy = false; waitingServer = false; handoffFor = null;
       myPlayerId = null; shownPendingSeq = -1; winnerShownSeq = -1;
@@ -4286,14 +4526,20 @@ if (typeof module !== 'undefined' && module.exports) {
       BMUI.closeOverlay(); BMUI.clearConfetti(); BMUI.hideHandoff();
     }
     updateView();
-    renderLobbyOverlay();
+    renderLobbyIfChanged();
   }
 
-  function guestStartGame(msg) {
+  function guestStartGame(room) {
     clearTimeout(joinTimeout); clearTimeout(waitingTimer);
-    if (!msg.state) return;
+    if (!room || !room.state) return;
     role = 'guest'; gameKind = 'online'; screen = 'game';
-    state = msg.state; myPlayerId = msg.yourId;
+    const map = Array.isArray(room.playerSeatMap) ? room.playerSeatMap : [];
+    const seat = myLobbySeat != null ? myLobbySeat : 0;
+    let pid = map[seat];
+    if (pid == null) pid = 0;
+    state = room.state; myPlayerId = pid;
+    lobbySeats = normalizeSeats(room.seats);
+    lobbyLength = room.length === 'classic' ? 'classic' : 'quick';
     fxBusy = false; waitingServer = false; disconnected = false; disconnectNoticeShown = false; handoffFor = null;
     shownPendingSeq = -1; winnerShownSeq = -1; netStateQueue = []; guestProcessing = false;
     connection = { text: '연결됨', tone: 'ok' };
@@ -4303,14 +4549,77 @@ if (typeof module !== 'undefined' && module.exports) {
     BMUI.Sfx.play('start');
     BMUI.toast('게임 시작!', cur && cur.id === myPlayerId ? '내 차례예요!' : `${cur ? cur.name : ''} 님부터 시작해요`, 'gold');
     afterStateSettledNetwork(null);
-    processGuestQueue();
+  }
+
+  async function guestJoinRoom() {
+    const code = sanitizeCode(homeSel.onlineCode);
+    if (code.length !== 4) {
+      homeSel.codeError = '4자리 영문·숫자 코드를 입력해 주세요.';
+      renderHomeOverlay();
+      const inp = BMUI.els.overlay.querySelector('[data-home="onlineCode"]');
+      if (inp) { try { inp.focus(); } catch (e) {} }
+      return;
+    }
+    if (!ensureRelayForHome()) return;
+    cleanupNetwork();
+    clearTimeout(aiTimer); aiTimer = null; clearTimeout(badgeTimer);
+    BMUI.hideHandoff();
+    screen = 'lobby'; role = 'guest'; gameKind = 'online'; state = null; handoffFor = null; myPlayerId = null;
+    fxBusy = false; waitingServer = false; disconnected = false; disconnectNoticeShown = false;
+    shownPendingSeq = -1; winnerShownSeq = -1; netStateQueue = []; guestProcessing = false;
+    joinName = (homeSel.onlineName || '').trim().slice(0, 12) || '플레이어 2';
+    joinColor = paletteHex(homeSel.onlineColor) || PALETTE[1].hex;
+    joinCode = code; roomCode = ''; hostToken = ''; guestToken = '';
+    lobbySeats = [null, null, null, null]; lobbyLength = 'quick';
+    lobbyPhase = 'connecting'; lobbyError = null; myLobbySeat = null;
+    connection = { text: '연결 중…', tone: 'idle' };
+    updateView();
+    renderLobbyOverlay();
+    clearTimeout(joinTimeout);
+    joinTimeout = setTimeout(() => {
+      if (role === 'guest' && screen === 'lobby' && lobbyPhase === 'connecting') {
+        joinShowError('방 응답이 없어요', '중계 서버가 응답하지 않아요. 인터넷 연결을 확인하고 다시 시도해 주세요.');
+      }
+    }, 12000);
+    try {
+      const data = await relayFetch('/rooms/' + code + '/join', { method: 'POST', body: { name: joinName, color: joinColor } });
+      if (role !== 'guest' || screen !== 'lobby') return;
+      if (!data.ok) {
+        if (data.status === 404) joinShowError('방을 찾을 수 없어요', `코드 ${code}의 방이 없어요. 코드를 다시 확인해 주세요.`);
+        else if (data.status === 409 && /가득/.test(data.error || '')) joinShowError('방이 가득 찼어요', '이미 4명이 모두 모였어요.');
+        else if (data.status === 409) joinShowError('이미 시작된 방이에요', '게임이 시작된 방에는 들어갈 수 없어요.');
+        else if (data.status === 410) joinShowError('방이 닫혔어요', '호스트가 방을 닫았어요.');
+        else joinShowError('입장할 수 없어요', data.error || '잠시 후 다시 시도해 주세요.');
+        return;
+      }
+      clearTimeout(joinTimeout);
+      roomCode = code; guestToken = data.guestToken; myLobbySeat = data.seatIndex;
+      lobbySeats = normalizeSeats(data.room && data.room.seats);
+      lobbyLength = data.room && data.room.length === 'classic' ? 'classic' : 'quick';
+      lobbyPhase = 'ready'; lobbyError = null;
+      connection = { text: '연결됨', tone: 'ok' };
+      saveSession();
+      renderLobbyOverlay();
+      kickPoll(1200);
+    } catch (e) {
+      if (role !== 'guest' || screen !== 'lobby') return;
+      if (e && e.code === 'no_relay') joinShowError('중계 서버가 필요해요', '중계 서버 URL이 아직 설정되지 않았어요');
+      else joinShowError('연결하지 못했어요', '중계 서버에 닿지 못했어요. 인터넷 연결을 확인해 주세요.');
+    }
   }
 
   function guestConnectionLost(text, title, message) {
     if (role !== 'guest') return;
+    stopPolling();
     disconnected = true; waitingServer = false; clearTimeout(waitingTimer);
     connection = { text: text || '상대 퇴장', tone: 'bad' };
     if (screen === 'lobby') {
+      if (lobbyPhase === 'connecting') {
+        cleanupNetwork();
+        screen = 'home'; state = null; role = null; gameKind = 'local'; connection = null;
+        updateView(); openHome('online');
+        return;
+      }
       lobbyPhase = 'error';
       lobbyError = { title: title || '연결이 끊겼어요', message: message || '호스트와의 연결이 끊겼어요.' };
       renderLobbyOverlay();
@@ -4392,17 +4701,14 @@ if (typeof module !== 'undefined' && module.exports) {
     openHome(tab || homeSel.tab || 'online');
   }
 
-  async function leaveRoomAndHome() {
+  function leaveRoomAndHome() {
     const wasHost = role === 'host';
     const wasGuest = role === 'guest';
-    if (wasHost) {
-      for (const entry of hostConns) {
-        if (entry.open) safeSend(entry.conn, { type: 'end', message: '호스트가 방을 닫았어요' });
-      }
-      await BMUI.sleep(90);
-    } else if (wasGuest) {
-      try { if (conn && conn.open) conn.send({ type: 'leave' }); } catch (e) {}
-    }
+    const code = roomCode;
+    const tok = wasHost ? hostToken : (wasGuest ? guestToken : '');
+    const leaving = (code && tok)
+      ? relayFetch('/rooms/' + encodeURIComponent(code) + '/leave', { method: 'POST', body: { token: tok }, timeout: 5000, keepalive: true }).catch(() => {})
+      : Promise.resolve();
     cleanupNetwork();
     clearTimeout(aiTimer); aiTimer = null; clearTimeout(badgeTimer); clearTimeout(waitingTimer);
     state = null; screen = 'home'; role = null; gameKind = 'local';
@@ -4411,25 +4717,114 @@ if (typeof module !== 'undefined' && module.exports) {
     BMUI.closeOverlay(); BMUI.clearConfetti(); BMUI.hideHandoff();
     updateView();
     openHome(wasHost || wasGuest ? 'online' : homeSel.tab);
+    return leaving;
   }
 
   function cleanupNetwork() {
-    role = null; // stop close/data handlers from reacting while tearing down
+    role = null; // stop handlers from reacting while tearing down
+    stopPolling();
+    clearSession();
     clearTimeout(joinTimeout); joinTimeout = null;
     clearTimeout(waitingTimer); waitingTimer = null;
     clearTimeout(aiTimer); aiTimer = null;
     clearTimeout(badgeTimer); badgeTimer = null;
-    if (conn) { try { conn.close(); } catch (e) {} }
-    conn = null;
-    for (const entry of hostConns) { try { if (entry.conn) entry.conn.close(); } catch (e) {} }
-    hostConns = [];
-    if (peer) { try { peer.destroy(); } catch (e) {} }
-    peer = null;
-    netActionQueue = []; netStateQueue = []; guestProcessing = false;
-    lobbySeats = [null, null, null, null]; roomCode = ''; myLobbySeat = null;
-    lobbyPhase = 'idle'; lobbyError = null; lobbyLength = 'quick';
+    clearTimeout(publishRetryTimer); publishRetryTimer = null;
+    publishBusy = false; publishDirty = false; pendingAcks = [];
+    lobbyPostBusy = false; lobbyWroteAt = 0; lastLobbyKey = '';
+    pollFailCount = 0;
+    netStateQueue = []; guestProcessing = false;
+    lobbySeats = [null, null, null, null]; roomCode = ''; hostToken = ''; guestToken = '';
+    myLobbySeat = null; lobbyPhase = 'idle'; lobbyError = null; lobbyLength = 'quick';
     connection = null; disconnected = false; disconnectNoticeShown = false;
     waitingServer = false; fxBusy = false; myPlayerId = null; handoffFor = null;
+    hostSeatPlayer = [null, null, null, null];
+    lastFx = [];
+  }
+
+  /* ======================================================================
+     SESSION RESTORE (tab reload / background tab reload survival)
+     ====================================================================== */
+  function tryRestoreSession() {
+    const s = readSession();
+    if (!s || !relayConfigured()) return false;
+    clearTimeout(aiTimer); aiTimer = null; clearTimeout(badgeTimer); badgeTimer = null;
+    fxBusy = false; waitingServer = false; disconnected = false; handoffFor = null;
+    shownPendingSeq = -1; winnerShownSeq = -1; netStateQueue = []; guestProcessing = false;
+    if (s.role === 'host') {
+      screen = 'lobby'; role = 'host'; gameKind = 'online'; state = null;
+      roomCode = s.code; hostToken = s.hostToken; guestToken = '';
+      lobbySeats = [null, null, null, null]; lobbyLength = 'quick';
+      lobbyPhase = 'connecting'; lobbyError = null; myLobbySeat = 0;
+      connection = { text: '재연결 중…', tone: 'warn' };
+      updateView();
+      renderLobbyOverlay();
+      hostResumeFromRoom();
+      return true;
+    }
+    screen = 'lobby'; role = 'guest'; gameKind = 'online'; state = null;
+    roomCode = s.code; guestToken = s.guestToken; hostToken = '';
+    joinCode = s.code; myLobbySeat = Number.isInteger(s.seat) ? s.seat : null;
+    lobbySeats = [null, null, null, null]; lobbyLength = 'quick';
+    lobbyPhase = 'connecting'; lobbyError = null;
+    connection = { text: '재연결 중…', tone: 'warn' };
+    updateView();
+    renderLobbyOverlay();
+    kickPoll(0);
+    return true;
+  }
+
+  async function hostResumeFromRoom() {
+    try {
+      const data = await relayFetch('/rooms/' + encodeURIComponent(roomCode) + '?token=' + encodeURIComponent(hostToken), { timeout: 10000 });
+      if (role !== 'host') return;
+      if (!data.ok || !data.room || data.room.closed) {
+        cleanupNetwork();
+        screen = 'home'; state = null; role = null; gameKind = 'local'; connection = null;
+        updateView(); openHome('online');
+        return;
+      }
+      const room = data.room;
+      lobbySeats = normalizeSeats(room.seats);
+      lobbyLength = room.length === 'classic' ? 'classic' : 'quick';
+      lobbyPhase = 'ready'; lobbyError = null;
+      connection = { text: '연결됨', tone: 'ok' };
+      if (room.phase === 'playing' && room.state) {
+        state = room.state; screen = 'game'; gameKind = 'online'; role = 'host';
+        hostSeatPlayer = Array.isArray(room.playerSeatMap) ? room.playerSeatMap.slice(0, 4) : [null, null, null, null];
+        myPlayerId = hostSeatPlayer[0] != null ? hostSeatPlayer[0] : 0;
+        lastFx = Array.isArray(room.fx) ? room.fx : [];
+        pendingAcks = [];
+        const gone = [];
+        for (let i = 1; i < 4; i++) {
+          const s = room.seats[i];
+          const humanLeft = (!s || s.ai) && hostSeatPlayer[i] != null;
+          if (humanLeft) {
+            const p = playerById(state, hostSeatPlayer[i]);
+            if (p && !p.ai) gone.push(hostSeatPlayer[i]);
+            hostSeatPlayer[i] = null;
+          }
+        }
+        BMUI.closeOverlay(); BMUI.clearConfetti(); BMUI.hideHandoff();
+        updateView();
+        kickPoll(200);
+        for (const pid of gone) hostGuestLeftGame(pid, '');
+        afterStateSettledNetwork(null);
+        if (!state.over) {
+          netStateQueue = Array.isArray(data.actions) ? data.actions.slice() : [];
+          flushNetQueue();
+        }
+        return;
+      }
+      updateView();
+      renderLobbyOverlay();
+      kickPoll(0);
+    } catch (e) {
+      if (role !== 'host') return;
+      lobbyPhase = 'error';
+      lobbyError = { title: '다시 연결하지 못했어요', message: '중계 서버에 닿지 못했어요. 인터넷 연결을 확인하고 다시 시도해 주세요.' };
+      connection = { text: '연결 끊김', tone: 'bad' };
+      if (screen === 'lobby') renderLobbyOverlay();
+    }
   }
 
   /* ======================================================================
@@ -4450,8 +4845,18 @@ if (typeof module !== 'undefined' && module.exports) {
       onHeaderAction: onHeaderAction,
       onHandoffDone: onHandoffDone
     });
-    loadPeerLib();
-    openHome(homeSel.tab);
+
+    // 앱 전환(카톡 등) 후 돌아오면 즉시 최신 상태를 받아온다
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState !== 'visible' || !role || screen === 'home') return;
+      if (screen === 'game' && state) updateView();
+      kickPoll(0);
+    });
+    window.addEventListener('online', () => {
+      if (role && screen !== 'home') kickPoll(0);
+    });
+
+    if (!tryRestoreSession()) openHome(homeSel.tab);
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
