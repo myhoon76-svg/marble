@@ -981,6 +981,9 @@ h1, h2, h3, p, ul { margin-top: 0; }
 .lobby-wait b { display: block; font-family: 'Jua', sans-serif; font-size: 14px; font-weight: 400; margin-bottom: 1px; }
 .lobby-wait span { display: block; font-family: 'Pretendard', sans-serif; font-size: 11px; line-height: 1.35; color: #4f5f50; font-weight: 600; }
 .spinner { width: 22px; height: 22px; border-radius: 50%; border: 3px solid rgba(36, 79, 63, .22); border-top-color: #24583f; animation: spin .8s linear infinite; flex: 0 0 auto; }
+.lobby-wait .spinner { flex: 0 0 auto; }
+.lobby-sync-note { display: flex; align-items: center; justify-content: center; gap: 6px; margin-top: 8px; padding: 7px 10px; border-radius: 10px; background: #fff4d8; border: 1px solid #e5c883; color: #6a4a08; font-family: 'Pretendard', sans-serif; font-size: 11.5px; font-weight: 700; }
+.lobby-sync-note .spinner { width: 13px; height: 13px; flex: 0 0 auto; }
 .lobby-connecting, .lobby-error { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 7px; padding: 14px 4px 4px; }
 .lobby-connecting h2, .lobby-error h2 { font-family: 'Jua', sans-serif; font-weight: 400; font-size: 23px; line-height: 1.25; margin: 4px 0 0; color: #24251c; word-break: keep-all; }
 .lobby-connecting p, .lobby-error p { font-family: 'Pretendard', sans-serif; font-size: 13px; line-height: 1.5; color: #555c4e; margin: 0; word-break: keep-all; }
@@ -2987,8 +2990,12 @@ if (typeof module !== 'undefined' && module.exports) {
 /* ==========================================================================
    Standalone web controller: 3 modes (online relay / solo AI / one-phone pass)
    Host is authoritative for online play. Guests send action intents.
-   v2.0.1 — Cloudflare Workers + KV HTTPS room relay (no WebRTC / no PeerJS).
+   v2.0.2 — Cloudflare Workers + KV HTTPS room relay (no WebRTC / no PeerJS).
             기본 중계 서버 URL을 내장해 별도 설정 없이 바로 온라인 대전.
+            KV 결과적 일관성으로 게스트 자리가 덮어써지는 사고 대비:
+              · room.seq 단조 가드(옛 스냅샷이 대기실·상태를 되돌리지 못하게)
+              · 게스트 자리 자동 회복(you.role === 'none' → 재입장)
+              · 방장 대기실의 게스트 자리 2회 확인 후 제거 / 대기실 갱신 직렬화
    ========================================================================== */
 (function () {
   'use strict';
@@ -3049,8 +3056,22 @@ if (typeof module !== 'undefined' && module.exports) {
   let publishDirty = false;
   let publishRetryTimer = null;
   let lobbyPostBusy = false;
+  let lobbyUpdateQueued = null;   // host: 전송 중에 바뀐 대기실 설정(최신 것만 나중에 전송)
   let lobbyWroteAt = 0;
   let lastLobbyKey = '';
+
+  // 방 스냅샷 단조 가드 (KV 결과적 일관성: 옛 seq/updatedAt 사본이 최신 화면을 덮지 못하게)
+  let lastRoomSeq = 0;
+  let lastRoomAt = 0;
+  // 게스트: 내 자리(self-heal) 추적
+  let seatJoinAt = 0;         // 내 guestToken 을 받은 스냅샷의 updatedAt
+  let seatMissCount = 0;      // 내 토큰이 없는(=입장 뒤에 덮어써진) 스냅샷이 연속으로 온 횟수
+  let seatSuspect = false;    // 내 자리 확인 중 표시
+  let seatHealing = false;    // 자동 재입장 POST 진행 중
+  let seatHealTries = 0;      // 이 방에서 자동 재입장 시도 횟수 (최대 3)
+  let seatHealBlockedUntil = 0;
+  // 방장: 사람 게스트 자리가 사라진 것처럼 보인 연속 횟수 (한 번에 지우지 않기)
+  let hostGuestMiss = [0, 0, 0, 0];
   let pollTimer = null;
   let pollBusy = false;
   let pollGen = 0;
@@ -3148,7 +3169,10 @@ if (typeof module !== 'undefined' && module.exports) {
       sessionStorage.setItem(SESSION_KEY, JSON.stringify({
         role: role, code: roomCode,
         hostToken: hostToken || undefined, guestToken: guestToken || undefined,
-        seat: myLobbySeat != null ? myLobbySeat : undefined
+        seat: myLobbySeat != null ? myLobbySeat : undefined,
+        joinAt: role === 'guest' ? (seatJoinAt || undefined) : undefined,
+        name: role === 'guest' ? joinName : undefined,
+        color: role === 'guest' ? joinColor : undefined
       }));
     } catch (e) {}
   }
@@ -3940,6 +3964,7 @@ if (typeof module !== 'undefined' && module.exports) {
     myPlayerId = null; fxBusy = false; waitingServer = false; disconnected = false; handoffFor = null;
     shownPendingSeq = -1; winnerShownSeq = -1; netStateQueue = []; pendingAcks = []; lastFx = [];
     hostSeatPlayer = [null, null, null, null];
+    hostGuestMiss = [0, 0, 0, 0];
     connection = { text: '연결됨', tone: 'ok' }; lobbyPhase = 'ready'; lobbyError = null;
     BMUI.closeOverlay(); BMUI.clearConfetti(); BMUI.hideHandoff();
     updateView();
@@ -3955,8 +3980,11 @@ if (typeof module !== 'undefined' && module.exports) {
         method: 'POST', body: { hostToken: hostToken, seats: publicSeats(), length: lobbyLength }
       });
       if (data && data.ok && data.room && role === 'host') {
-        lobbySeats = normalizeSeats(data.room.seats);
-        lobbyLength = data.room.length === 'classic' ? 'classic' : 'quick';
+        if (hostSnapshotAcceptable(data.room)) {
+          markSnapshot(data.room);
+          lobbySeats = hostLobbySeatsFrom(data.room);
+          lobbyLength = data.room.length === 'classic' ? 'classic' : 'quick';
+        }
         lobbyWroteAt = Date.now();
       }
     } catch (e) {}
@@ -3995,6 +4023,32 @@ if (typeof module !== 'undefined' && module.exports) {
     return 2000;
   }
 
+  /* ---------------- room snapshot ordering guard (KV eventual consistency) -------------
+     Cloudflare KV 는 방 하나를 키 1개(room:CODE)에 통째로 저장한다. 다른 위치/늦은 읽기가
+     옛 사본을 돌려주면 seq 가 뒤로 가거나, 게스트 자리가 사라진 사본이 보일 수 있다.
+     → (seq, updatedAt) 이 뒤로 가는 스냅샷은 대기실·상태에 반영하지 않는다. */
+  function snapAt(room) { return Number(room && room.updatedAt) || 0; }
+  function snapSeq(room) { return Number(room && room.seq) || 0; }
+  function snapshotNewer(room) {
+    const seq = snapSeq(room), at = snapAt(room);
+    if (seq > lastRoomSeq) return true;
+    if (seq < lastRoomSeq) return false;
+    return at >= lastRoomAt;
+  }
+  function snapshotHasNewerWrite(room) { return snapAt(room) > lastRoomAt; }
+  function markSnapshot(room) {
+    if (!room) return;
+    const seq = snapSeq(room), at = snapAt(room);
+    if (seq > lastRoomSeq) lastRoomSeq = seq;
+    if (at > lastRoomAt) lastRoomAt = at;
+  }
+  function resetRoomTracking() {
+    lastRoomSeq = 0; lastRoomAt = 0;
+    seatJoinAt = 0; seatMissCount = 0; seatSuspect = false; seatHealing = false;
+    seatHealTries = 0; seatHealBlockedUntil = 0;
+    hostGuestMiss = [0, 0, 0, 0];
+  }
+
   async function pollOnce() {
     if (pollBusy || !role || screen === 'home' || !roomCode) return;
     const gen = pollGen;
@@ -4016,7 +4070,7 @@ if (typeof module !== 'undefined' && module.exports) {
       }
       if (!data.room) return;
       if (role === 'host') hostApplyRoom(data.room, data.actions || []);
-      else guestApplyRoom(data.room);
+      else guestApplyRoom(data.room, data.you);
     } catch (e) {
       if (gen !== pollGen) return;
       pollFailCount++;
@@ -4050,22 +4104,63 @@ if (typeof module !== 'undefined' && module.exports) {
   }
 
   /* ---------------- host side of poll ---------------- */
+  function hostKeepsKnownGuests(room) {
+    const nextSeats = normalizeSeats(room.seats);
+    for (let i = 1; i < 4; i++) {
+      const before = lobbySeats[i];
+      if (!before || before.ai || before.isHost) continue;
+      const after = nextSeats[i];
+      if (!(after && !after.ai && after.name === before.name)) return false;
+    }
+    return true;
+  }
+  // seq 가 뒤로 갔더라도(유실된 업데이트) 더 새로운 쓰기이고 우리가 아는 사람 게스트 자리를
+  // 하나도 잃지 않았다면 받아들인다. (자리를 잃은 사본은 절대 받지 않는다)
+  function hostSnapshotAcceptable(room) {
+    if (snapshotNewer(room)) return true;
+    return snapshotHasNewerWrite(room) && hostKeepsKnownGuests(room);
+  }
+
   function hostApplyRoom(room, actions) {
     if (!room || role !== 'host') return;
     if (room.closed) { onRoomGone(); return; }
     if (screen === 'lobby') { hostSyncLobbyFromRoom(room); return; }
     if (screen !== 'game') return;
-    hostCheckGameSeats(room);
     if (Array.isArray(actions) && actions.length) {
       for (const a of actions) netStateQueue.push(a);
       flushNetQueue();
     }
+    if (!hostSnapshotAcceptable(room)) return;
+    markSnapshot(room);
+    hostCheckGameSeats(room);
+  }
+
+  // 방 스냅샷의 좌석표를 받아들이되, 이미 알고 있던 사람 게스트 자리가 갑자기 비면
+  // 한 스냅샷만으로는 지우지 않고 다음 스냅샷에서도 없을 때만 지운다.
+  function hostLobbySeatsFrom(room) {
+    const nextSeats = normalizeSeats(room.seats);
+    for (let i = 1; i < 4; i++) {
+      const before = lobbySeats[i];
+      const after = nextSeats[i];
+      const knownHuman = !!(before && !before.ai && !before.isHost);
+      const stillHuman = !!(before && after && !after.ai && !after.isHost && after.name === before.name);
+      if (knownHuman && !stillHuman) {
+        hostGuestMiss[i] = (hostGuestMiss[i] || 0) + 1;
+        if (hostGuestMiss[i] < 2) nextSeats[i] = before;   // 1차: 유예 (스테일/덮어쓰기 사본 대비)
+        else hostGuestMiss[i] = 0;                           // 2차: 진짜 나감
+      } else {
+        hostGuestMiss[i] = 0;
+      }
+    }
+    return nextSeats;
   }
 
   function hostSyncLobbyFromRoom(room) {
     if (lobbyPostBusy) return;
     if (Date.now() - lobbyWroteAt < 800) return;
-    const nextSeats = normalizeSeats(room.seats);
+    if (!hostSnapshotAcceptable(room)) return;   // 옛 seq/updatedAt 스냅샷으로 되돌리지 않는다
+    markSnapshot(room);
+    const nextSeats = hostLobbySeatsFrom(room);
     const nextLen = room.length === 'classic' ? 'classic' : 'quick';
     const curJson = JSON.stringify(publicSeats());
     const nextJson = JSON.stringify(nextSeats.map(s => s ? { name: s.name, color: s.color, ai: !!s.ai, isHost: !!s.isHost } : null));
@@ -4085,13 +4180,18 @@ if (typeof module !== 'undefined' && module.exports) {
     for (let i = 1; i < 4; i++) {
       const local = lobbySeats[i];
       const remote = room.seats[i];
-      const remoteHuman = !!(remote && !remote.ai);
+      const remoteHuman = !!(remote && !remote.ai && (!local || remote.name === local.name));
       if (local && !local.ai && !local.isHost && !remoteHuman) {
+        hostGuestMiss[i] = (hostGuestMiss[i] || 0) + 1;
+        if (hostGuestMiss[i] < 2) continue;   // 스테일 스냅샷일 수 있으니 한 번 더 확인
+        hostGuestMiss[i] = 0;
         const pid = hostSeatPlayer[i];
         const nm = local.name;
         lobbySeats[i] = null;
         hostSeatPlayer[i] = null;
         if (pid != null) hostGuestLeftGame(pid, nm);
+      } else {
+        hostGuestMiss[i] = 0;
       }
     }
   }
@@ -4128,21 +4228,106 @@ if (typeof module !== 'undefined' && module.exports) {
   }
 
   /* ---------------- guest side of poll ---------------- */
-  function guestApplyRoom(room) {
+  function guestApplyRoom(room, you) {
     if (!room || role !== 'guest') return;
     if (room.closed) {
       if (screen === 'lobby' && lobbyPhase === 'connecting') { onRoomGone(); return; }
       guestConnectionLost('상대 퇴장', '호스트가 방을 닫았어요', '호스트가 방을 나갔어요.');
       return;
     }
-    if (room.phase === 'lobby') { applyGuestLobby(room); return; }
+    if (room.phase === 'lobby') {
+      checkGuestSeat(room, you);
+      applyGuestLobby(room, you);
+      return;
+    }
     if (room.phase !== 'playing' || !room.state) return;
     if (screen === 'lobby') { guestStartGame(room); return; }
     if (screen !== 'game') return;
+    markSnapshot(room);
     if (!state || Number(room.state.seq) > Number(state.seq)) {
       netStateQueue.push({ state: room.state, fx: (room.fxSeq === room.state.seq) ? (room.fx || []) : [] });
       processGuestQueue();
     }
+  }
+
+  /* ---------------- guest seat self-heal ----------------
+     KV 유실 업데이트(방장의 /lobby 쓰기가 옛 사본을 읽어 되쓰는 등)로 게스트 토큰이 사라지면
+     서버가 you.role='none' 을 준다. 입장 전 옛 사본(updatedAt < seatJoinAt)과 구분해서,
+     입장 뒤에 덮어써진 것이 확인되면(연속 2회) 같은 이름·색으로 자동 재입장한다. */
+  function noteGuestJoin(room, token, seatIndex) {
+    guestToken = token;
+    if (Number.isInteger(seatIndex)) myLobbySeat = seatIndex;
+    seatJoinAt = snapAt(room) || Date.now();
+    seatMissCount = 0; seatSuspect = false; seatHealing = false;
+    seatHealTries = 0; seatHealBlockedUntil = 0;
+    markSnapshot(room);
+  }
+
+  function checkGuestSeat(room, you) {
+    if (role !== 'guest' || screen !== 'lobby' || !guestToken) return;
+    if (seatHealing) return;
+    const mine = !!(you && you.role === 'guest' && Number.isInteger(you.seatIndex));
+    if (mine) {
+      if (seatSuspect || seatMissCount > 0) { seatSuspect = false; seatMissCount = 0; renderLobbyIfChanged(); }
+      if (myLobbySeat !== you.seatIndex) { myLobbySeat = you.seatIndex; saveSession(); renderLobbyIfChanged(); }
+      return;
+    }
+    if (snapAt(room) < seatJoinAt) return;   // 입장 전 사본(스테일 읽기) — 자리 유실 증거가 아니다
+    seatMissCount++;
+    if (!seatSuspect) { seatSuspect = true; renderLobbyIfChanged(); }
+    if (seatMissCount >= 2) startGuestSeatHeal();
+  }
+
+  async function startGuestSeatHeal() {
+    if (role !== 'guest' || screen !== 'lobby' || !guestToken || !roomCode) return;
+    if (seatHealing) return;
+    if (seatHealTries >= 3) {
+      joinShowError('자리를 되찾지 못했어요', '방 상태가 바뀌어 다시 들어갈 수 없어요. 처음으로 돌아가 다시 입장해 주세요.');
+      return;
+    }
+    if (Date.now() < seatHealBlockedUntil) return;
+    seatHealing = true;
+    seatHealTries++;
+    seatMissCount = 0;
+    seatSuspect = true;
+    connection = { text: '자리 되찾는 중…', tone: 'warn' };
+    renderLobbyIfChanged();
+    let data = null;
+    try {
+      data = await relayFetch('/rooms/' + encodeURIComponent(roomCode) + '/join', {
+        method: 'POST', body: { name: joinName, color: joinColor }, timeout: 10000
+      });
+    } catch (e) { data = null; }
+    if (role !== 'guest' || screen !== 'lobby') { seatHealing = false; return; }
+    if (data && data.ok && data.guestToken) {
+      noteGuestJoin(data.room, data.guestToken, data.seatIndex);
+      if (data.room) {
+        lobbySeats = normalizeSeats(data.room.seats);
+        lobbyLength = data.room.length === 'classic' ? 'classic' : 'quick';
+      }
+      lobbyPhase = 'ready'; lobbyError = null;
+      connection = { text: '연결됨', tone: 'ok' };
+      disconnected = false; disconnectNoticeShown = false;
+      saveSession();
+      BMUI.toast('자리를 되찾았어요', '방으로 다시 들어왔어요', 'good');
+      updateView();
+      renderLobbyOverlay();
+      kickPoll(500);
+      return;
+    }
+    seatHealing = false;
+    const st = data ? data.status : 0;
+    if (st === 404) { onRoomGone(); return; }
+    if (st === 410) { guestConnectionLost('상대 퇴장', '방이 닫혔어요', '호스트가 방을 닫았어요.'); return; }
+    if (st === 409) {
+      if (/가득/.test((data && data.error) || '')) joinShowError('방이 가득 찼어요', '자리를 되찾는 사이 다른 친구가 들어왔어요. 처음으로 돌아가 다시 입장해 주세요.');
+      else joinShowError('이미 시작된 방이에요', '자리를 되찾는 사이 게임이 시작됐어요. 방장에게 다시 초대를 부탁해 주세요.');
+      return;
+    }
+    // 일시적인 네트워크/서버 오류 → 잠시 뒤 다음 폴링에서 다시 시도
+    seatHealBlockedUntil = Date.now() + 1200 * seatHealTries;
+    connection = { text: '재연결 중…', tone: 'warn' };
+    renderLobbyIfChanged();
   }
 
   /* ======================================================================
@@ -4216,7 +4401,8 @@ if (typeof module !== 'undefined' && module.exports) {
     return JSON.stringify([
       role, lobbyPhase, roomCode, lobbySeats, lobbyLength, myLobbySeat,
       connection && connection.text, connection && connection.tone,
-      lobbyError && lobbyError.title, lobbyError && lobbyError.message
+      lobbyError && lobbyError.title, lobbyError && lobbyError.message,
+      role === 'guest' ? (seatSuspect ? 1 : 0) : 0, role === 'guest' ? (seatHealing ? 1 : 0) : 0
     ]);
   }
   function renderLobbyIfChanged() {
@@ -4273,13 +4459,16 @@ if (typeof module !== 'undefined' && module.exports) {
           ${bottom}`;
       } else {
         const lenLabel = lobbyLength === 'quick' ? '빠른 판 15턴' : '파산까지 클래식';
+        const syncing = !!(seatSuspect || seatHealing);
+        const syncNote = syncing ? `<div class="lobby-sync-note" role="status"><span class="spinner" aria-hidden="true"></span><span>내 자리 확인 중…</span></div>` : '';
         inner = `<div class="lobby-top"><span class="lobby-tag">온라인 방</span>${connBadgeHtml(connection || { text: '연결 중…', tone: 'idle' })}</div>
           <div class="lobby-head"><h2>방에 입장했어요!</h2><p>호스트가 게임을 시작하길 기다리는 중이에요.</p>${codeBoxes}${shareGrid}</div>
-          <div class="lobby-section-label">함께할 여행자<span>${count}/4명</span></div>
+          <div class="lobby-section-label">함께할 여행자<span>${syncing ? '자리 확인 중…' : `${count}/4명`}</span></div>
           <div class="seat-list">${lobbySeatsHtml()}</div>
+          ${syncNote}
           <div class="lobby-section-label">여행 일정<span>호스트가 정해요</span></div>
           <div class="lobby-info-row"><span>게임 길이</span><b>${lenLabel}</b></div>
-          <div class="lobby-wait"><span class="spinner" aria-hidden="true"></span><div><b>게임 시작을 기다리는 중…</b><span>곧 게임이 시작돼요. 화면을 닫지 마세요!</span></div></div>
+          <div class="lobby-wait"><span class="spinner" aria-hidden="true"></span><div><b>${syncing ? '내 자리를 다시 확인하는 중…' : '게임 시작을 기다리는 중…'}</b><span>${syncing ? '잠시만 기다려 주세요. 방으로 자리를 되찾고 있어요.' : '곧 게임이 시작돼요. 화면을 닫지 마세요!'}</span></div></div>
           <div class="lobby-bottom"><button type="button" class="opt skip" data-lobby-leave><span class="opt-main"><span class="opt-label">나가기</span></span></button></div>`;
       }
     }
@@ -4322,36 +4511,51 @@ if (typeof module !== 'undefined' && module.exports) {
 
   async function postLobbyUpdate(nextSeats, nextLength) {
     if (role !== 'host' || !hostToken || screen !== 'lobby' || !roomCode) return;
+    // 겹쳐 보내면 KV 읽기-쓰기가 서로 경쟁하므로 한 번에 하나씩, 그사이 바뀐 최신 설정만 이어 보낸다
+    if (lobbyPostBusy) {
+      lobbyUpdateQueued = { seats: nextSeats, length: nextLength };
+      return;
+    }
     lobbyPostBusy = true;
     const seatsPayload = nextSeats.map(s => s ? { name: s.name, color: s.color, ai: !!s.ai, isHost: !!s.isHost } : null);
     try {
       const data = await relayFetch('/rooms/' + encodeURIComponent(roomCode) + '/lobby', {
         method: 'POST', body: { hostToken: hostToken, seats: seatsPayload, length: nextLength }
       });
-      if (role !== 'host') return;
+      if (role !== 'host' || screen !== 'lobby') { lobbyPostBusy = false; lobbyUpdateQueued = null; return; }
       if (!data.ok) {
         BMUI.toast('설정을 바꾸지 못했어요', data.error || '잠시 후 다시 시도해 주세요', 'bad');
         lobbyPostBusy = false;
+        lobbyUpdateQueued = null;
         lobbyWroteAt = 0;
         kickPoll(0);
         return;
       }
       if (data.room) {
-        lobbySeats = normalizeSeats(data.room.seats);
-        lobbyLength = data.room.length === 'classic' ? 'classic' : 'quick';
+        // 응답 사본이 옛 seq 라면 되돌리지 않고, 최신일 때만 반영(사람 게스트는 2회 확인 후 제거)
+        if (hostSnapshotAcceptable(data.room)) {
+          markSnapshot(data.room);
+          lobbySeats = hostLobbySeatsFrom(data.room);
+          lobbyLength = data.room.length === 'classic' ? 'classic' : 'quick';
+        }
         lobbyWroteAt = Date.now();
       }
     } catch (e) {
       if (role === 'host') {
         BMUI.toast('연결하지 못했어요', '인터넷 연결을 확인해 주세요', 'bad');
         lobbyPostBusy = false;
+        lobbyUpdateQueued = null;
         lobbyWroteAt = 0;
         kickPoll(0);
         return;
       }
     }
     lobbyPostBusy = false;
-    if (role === 'host' && screen === 'lobby') renderLobbyIfChanged();
+    if (role === 'host' && screen === 'lobby') {
+      renderLobbyIfChanged();
+      const q = lobbyUpdateQueued; lobbyUpdateQueued = null;
+      if (q) postLobbyUpdate(q.seats, q.length);
+    }
   }
 
   function addAiSeat() {
@@ -4473,6 +4677,8 @@ if (typeof module !== 'undefined' && module.exports) {
       roomCode = data.code; hostToken = data.hostToken;
       lobbySeats = normalizeSeats(data.room && data.room.seats);
       lobbyLength = data.room && data.room.length === 'classic' ? 'classic' : 'quick';
+      markSnapshot(data.room);
+      hostGuestMiss = [0, 0, 0, 0];
       lobbyPhase = 'ready'; lobbyError = null;
       connection = { text: '연결됨', tone: 'ok' };
       saveSession();
@@ -4507,24 +4713,52 @@ if (typeof module !== 'undefined' && module.exports) {
     return out;
   }
 
-  function applyGuestLobby(room) {
+  function enterGuestLobbyScreen() {
+    if (screen === 'lobby') return;
+    clearTimeout(aiTimer); aiTimer = null; clearTimeout(waitingTimer);
+    screen = 'lobby'; state = null; fxBusy = false; waitingServer = false; handoffFor = null;
+    myPlayerId = null; shownPendingSeq = -1; winnerShownSeq = -1;
+    netStateQueue = []; guestProcessing = false;
+    BMUI.closeOverlay(); BMUI.clearConfetti(); BMUI.hideHandoff();
+  }
+
+  function applyGuestLobby(room, you) {
     clearTimeout(joinTimeout);
+    const mine = !!(you && you.role === 'guest' && Number.isInteger(you.seatIndex));
+    if (guestToken && !mine) {
+      // 내 토큰이 없는 스냅샷은 대기실 화면을 덮지 않는다.
+      //   · 입장 전 옛 사본(스테일 읽기) → 그냥 무시
+      //   · 입장 뒤 덮어써진 사본 → 자리 회복 로직(checkGuestSeat)이 처리, 화면에는 '확인 중' 안내
+      // 다만 세션 복원(connecting)·재대전(game→lobby)처럼 화면 전환은 해 줘야 하는 경우에는
+      // 서버 상태를 일단 보여 주고 회복 로직에 맡긴다.
+      if (lobbyPhase === 'connecting' || screen !== 'lobby') {
+        enterGuestLobbyScreen();
+        roomCode = room.code || joinCode || roomCode; joinCode = roomCode;
+        lobbySeats = normalizeSeats(room.seats);
+        lobbyLength = room.length === 'classic' ? 'classic' : 'quick';
+        lobbyPhase = 'ready'; lobbyError = null;
+        connection = { text: '연결됨', tone: 'ok' };
+        disconnected = false; disconnectNoticeShown = false;
+        if (snapshotNewer(room)) markSnapshot(room);
+        updateView();
+        renderLobbyIfChanged();
+      }
+      return;
+    }
+    // 옛 사본(seq·updatedAt 이 뒤)은 대기실을 되돌리지 않는다.
+    // (seq 가 뒤로 간 새 쓰기라도 내 토큰이 이 사본에 있으면 안전하므로 받아들인다)
+    if (!snapshotNewer(room) && !(mine && snapshotHasNewerWrite(room))) return;
+    markSnapshot(room);
     role = 'guest'; gameKind = 'online';
     roomCode = room.code || joinCode || roomCode;
     joinCode = roomCode;
     lobbySeats = normalizeSeats(room.seats);
     lobbyLength = room.length === 'classic' ? 'classic' : 'quick';
+    if (mine) myLobbySeat = you.seatIndex;
     lobbyPhase = 'ready'; lobbyError = null;
     connection = { text: '연결됨', tone: 'ok' };
     disconnected = false; disconnectNoticeShown = false;
-    if (screen !== 'lobby') {
-      // 재대전 등으로 대기실로 돌아옴
-      clearTimeout(aiTimer); aiTimer = null; clearTimeout(waitingTimer);
-      screen = 'lobby'; state = null; fxBusy = false; waitingServer = false; handoffFor = null;
-      myPlayerId = null; shownPendingSeq = -1; winnerShownSeq = -1;
-      netStateQueue = []; guestProcessing = false;
-      BMUI.closeOverlay(); BMUI.clearConfetti(); BMUI.hideHandoff();
-    }
+    enterGuestLobbyScreen();
     updateView();
     renderLobbyIfChanged();
   }
@@ -4532,6 +4766,8 @@ if (typeof module !== 'undefined' && module.exports) {
   function guestStartGame(room) {
     clearTimeout(joinTimeout); clearTimeout(waitingTimer);
     if (!room || !room.state) return;
+    markSnapshot(room);
+    seatMissCount = 0; seatSuspect = false; seatHealing = false; seatHealTries = 0; seatHealBlockedUntil = 0;
     role = 'guest'; gameKind = 'online'; screen = 'game';
     const map = Array.isArray(room.playerSeatMap) ? room.playerSeatMap : [];
     const seat = myLobbySeat != null ? myLobbySeat : 0;
@@ -4593,7 +4829,8 @@ if (typeof module !== 'undefined' && module.exports) {
         return;
       }
       clearTimeout(joinTimeout);
-      roomCode = code; guestToken = data.guestToken; myLobbySeat = data.seatIndex;
+      noteGuestJoin(data.room, data.guestToken, data.seatIndex);
+      roomCode = code; myLobbySeat = data.seatIndex;
       lobbySeats = normalizeSeats(data.room && data.room.seats);
       lobbyLength = data.room && data.room.length === 'classic' ? 'classic' : 'quick';
       lobbyPhase = 'ready'; lobbyError = null;
@@ -4730,8 +4967,9 @@ if (typeof module !== 'undefined' && module.exports) {
     clearTimeout(badgeTimer); badgeTimer = null;
     clearTimeout(publishRetryTimer); publishRetryTimer = null;
     publishBusy = false; publishDirty = false; pendingAcks = [];
-    lobbyPostBusy = false; lobbyWroteAt = 0; lastLobbyKey = '';
+    lobbyPostBusy = false; lobbyUpdateQueued = null; lobbyWroteAt = 0; lastLobbyKey = '';
     pollFailCount = 0;
+    resetRoomTracking();
     netStateQueue = []; guestProcessing = false;
     lobbySeats = [null, null, null, null]; roomCode = ''; hostToken = ''; guestToken = '';
     myLobbySeat = null; lobbyPhase = 'idle'; lobbyError = null; lobbyLength = 'quick';
@@ -4764,6 +5002,10 @@ if (typeof module !== 'undefined' && module.exports) {
     screen = 'lobby'; role = 'guest'; gameKind = 'online'; state = null;
     roomCode = s.code; guestToken = s.guestToken; hostToken = '';
     joinCode = s.code; myLobbySeat = Number.isInteger(s.seat) ? s.seat : null;
+    if (s.name) joinName = String(s.name).slice(0, 12);
+    if (s.color) joinColor = s.color;
+    seatJoinAt = Number(s.joinAt) || 0;
+    seatMissCount = 0; seatSuspect = false; seatHealing = false; seatHealTries = 0; seatHealBlockedUntil = 0;
     lobbySeats = [null, null, null, null]; lobbyLength = 'quick';
     lobbyPhase = 'connecting'; lobbyError = null;
     connection = { text: '재연결 중…', tone: 'warn' };
@@ -4784,6 +5026,8 @@ if (typeof module !== 'undefined' && module.exports) {
         return;
       }
       const room = data.room;
+      markSnapshot(room);
+      hostGuestMiss = [0, 0, 0, 0];
       lobbySeats = normalizeSeats(room.seats);
       lobbyLength = room.length === 'classic' ? 'classic' : 'quick';
       lobbyPhase = 'ready'; lobbyError = null;
