@@ -1,0 +1,34 @@
+# 부루마블 · 세계여행 v3.0 중계 서버 — Cloudflare Workers + Durable Object(SQLite, 무료 플랜)
+#
+# 배포 방법 2가지 (자세한 안내: SETUP_DO_KO.md)
+#  A) Cloudflare 대시보드 → Workers & Pages → marble-relay → Settings → Builds → Connect
+#     → GitHub 저장소 myhoon76-svg/marble-relay 연결 → Save and Deploy  (명령어 입력 없음)
+#  B) 이 폴더에서:  npx wrangler deploy
+#
+# 기존 Worker 와 같은 이름(marble-relay)이어야 같은 주소
+#   https://marble-relay.myhoon76.workers.dev
+# 로 배포되고, 클라이언트 기본 URL 을 바꾸지 않아도 됩니다.
+
+name = "marble-relay"
+main = "worker-do.js"
+compatibility_date = "2026-12-01"
+
+# 실시간 방 상태 저장소 (방 1개 = Durable Object 1개, 무료 플랜 = SQLite 백엔드)
+[[durable_objects.bindings]]
+name = "ROOM_DO"
+class_name = "RoomDO"
+
+# 최초 1회 Durable Object 클래스(RoomDO) 생성 마이그레이션 — 무료 플랜 필수: new_sqlite_classes
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RoomDO"]
+
+# (선택) KV 폴백용 ROOMS 바인딩은 wrangler 설정에 넣지 않아도 됩니다.
+# ROOM_DO 가 연결되면 KV 는 전혀 사용하지 않아요.
+# 만약 KV 폴백도 함께 두고 싶으면 대시보드 KV 네임스페이스 ID 를 아래에 채우세요:
+# [[kv_namespaces]]
+# binding = "ROOMS"
+# id = "<대시보드 KV 네임스페이스 ID>"
+
+[observability]
+enabled = true

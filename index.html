@@ -1032,6 +1032,14 @@ h1, h2, h3, p, ul { margin-top: 0; }
 .relay-check.tone-bad { color: #7e261c; background: #fbe2dc; border: 1px solid #dca79d; }
 .relay-check.tone-idle { color: #55594c; background: #f0eadb; border: 1px solid #d8caae; }
 
+/* ------------------------------ v3.0 실시간 배지 ------------------------------ */
+.conn-badge.tone-live { color: #d9ffe9; border-color: #2f7d62; }
+.conn-badge.tone-live .conn-dot {
+  background: #4fe39a; box-shadow: 0 0 0 3px rgba(79, 227, 154, .22);
+  animation: livePulse 1.6s ease-in-out infinite;
+}
+@keyframes livePulse { 0%, 100% { opacity: 1; } 50% { opacity: .4; } }
+
 </style>
 </head>
 <body>
@@ -2990,6 +2998,13 @@ if (typeof module !== 'undefined' && module.exports) {
 /* ==========================================================================
    Standalone web controller: 3 modes (online relay / solo AI / one-phone pass)
    Host is authoritative for online play. Guests send action intents.
+   v3.0 — 실시간 WebSocket (Cloudflare Durable Object) + KV 자동 폴백
+              · /health 로 중계 서버 능력 감지(hasDo/ws) → true 면 방마다
+                wss://…/rooms/:code/ws?token=… 연결, 모든 변경(입장·길이·시작·주사위·
+                구매·턴 넘김·재대전·퇴장)을 0.1초급 push 로 즉시 반영(● 실시간 배지)
+              · WS 가 열려 있는 동안 폴링 중지(15초 keepalive ping), 끊기면 자동 재연결 +
+                그 사이엔 KV 폴백 폴링(400/600/250ms)으로 계속 동기화
+              · hasDo 가 없는 KV 전용 Worker 로도 그대로 동작(● 연결됨 · 빠른 폴링)
    v2.0.2 — Cloudflare Workers + KV HTTPS room relay (no WebRTC / no PeerJS).
             기본 중계 서버 URL을 내장해 별도 설정 없이 바로 온라인 대전.
             KV 결과적 일관성으로 게스트 자리가 덮어써지는 사고 대비:
@@ -3003,6 +3018,7 @@ if (typeof module !== 'undefined' && module.exports) {
   // ▼▼ 기본 중계 서버(Cloudflare Worker) 주소 — 설정 없이 모든 기기에서 바로 연결돼요.
   //    온라인 탭의 「중계 서버 URL 설정」에서 저장한 값(localStorage['bm_relay_url'])이 있으면 그 값이 우선해요.
   const DEFAULT_RELAY_URL = 'https://marble-relay.myhoon76.workers.dev';
+  const BM_ONLINE_VERSION = '3.0';
   const RELAY_STORAGE_KEY = 'bm_relay_url';
   const SESSION_KEY = 'bm_relay_session';
 
@@ -3079,6 +3095,17 @@ if (typeof module !== 'undefined' && module.exports) {
   let relaySetupOpen = false;
   let relayCheck = null;       // {tone, text}
 
+  // v3.0 실시간 WebSocket (Durable Object) 전송
+  let relayInfo = null;        // { url, data:{ok,hasKv,hasDo,version}, at } — /health 결과 캐시
+  let relayInfoPromise = null;
+  let realtimeEnabled = false; // 이 방에서 WebSocket 사용(서버 /health 가 hasDo/ws)
+  let ws = null;
+  let wsReady = false;
+  let wsGen = 0;
+  let wsRetryTimer = null;
+  let wsRetryCount = 0;
+  let pingTimer = null;        // 15초 keepalive ping
+
   let joinName = '플레이어 2';
   let joinColor = PALETTE[1].hex;
   let joinCode = '';
@@ -3105,7 +3132,7 @@ if (typeof module !== 'undefined' && module.exports) {
   function isLocalGame() { return screen === 'game' && !isNetwork(); }
   function isPassLocal() { return isLocalGame() && state && String(state.modeKey || '').startsWith('pass'); }
   function hasActiveHuman(st) { return !!st && st.players.some(p => p.active && !p.ai); }
-  function aiSpeed(st) { return hasActiveHuman(st || state) ? 0.8 : 0.3; }
+  function aiSpeed(st) { return hasActiveHuman(st || state) ? 0.62 : 0.25; }
   function modeDef(key) { return MODE_DEFS.find(m => m.key === key) || MODE_DEFS[0]; }
   function passCount(modeKey) { return modeKey === 'pass4' ? 4 : modeKey === 'pass3' ? 3 : 2; }
   function sanitizeCode(v) { return String(v || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4); }
@@ -3161,6 +3188,155 @@ if (typeof module !== 'undefined' && module.exports) {
     }
     data.status = resp.status;
     return data;
+  }
+
+  /* ---------------- v3.0 실시간 전송 (Durable Object WebSocket) ----------------
+     /health 에서 hasDo === true (또는 ws === true) 이면 방마다 WebSocket 을 열어
+     서버가 보내는 { type:'room', room, actions(방장만), you } 를 즉시 반영한다.
+     WS 가 연결된 동안에는 폴링하지 않고(15초 ping 만), 끊기면 자동 재연결하면서
+     그 사이엔 KV 폴백 폴링으로 계속 동기화한다. */
+
+  function connectionOk() {
+    return realtimeActive() ? { text: '실시간', tone: 'live' } : { text: '연결됨', tone: 'ok' };
+  }
+
+  async function detectRelayInfo(force) {
+    const url = getRelayUrl();
+    if (!url) return null;
+    const now = Date.now();
+    if (!force && relayInfo && relayInfo.url === url && (now - relayInfo.at) < 300000) return relayInfo.data;
+    if (!force && relayInfoPromise) return relayInfoPromise;
+    relayInfoPromise = (async () => {
+      let data = null;
+      try { data = await relayFetch('/health', { timeout: 6000 }); } catch (e) { data = null; }
+      const ok = !!(data && data.ok);
+      const norm = {
+        ok: ok,
+        hasKv: !!(ok && data.hasKv),
+        hasDo: !!(ok && (data.hasDo === true || data.ws === true)),
+        version: (ok && data.version) ? String(data.version) : ''
+      };
+      if (ok) relayInfo = { url: url, data: norm, at: Date.now() };
+      return norm;
+    })();
+    try { return await relayInfoPromise; } finally { relayInfoPromise = null; }
+  }
+
+  function realtimeUrl(code, token) {
+    const base = getRelayUrl();
+    if (!base) return '';
+    const wsBase = base.replace(/^https:\/\//i, 'wss://').replace(/^http:\/\//i, 'ws://');
+    return wsBase + '/rooms/' + encodeURIComponent(code) + '/ws?token=' + encodeURIComponent(token || '');
+  }
+
+  function realtimeActive() {
+    return !!(realtimeEnabled && wsReady && ws && ws.readyState === 1);
+  }
+
+  function closeRealtime() {
+    wsGen++;
+    clearTimeout(wsRetryTimer); wsRetryTimer = null;
+    clearInterval(pingTimer); pingTimer = null;
+    wsReady = false;
+    wsRetryCount = 0;
+    if (ws) {
+      const old = ws; ws = null;
+      try { old.onopen = old.onmessage = old.onerror = old.onclose = null; old.close(1000, 'client-close'); } catch (e) {}
+    }
+  }
+
+  function scheduleRealtimeRetry(gen, delay) {
+    if (gen !== wsGen) return;
+    clearTimeout(wsRetryTimer);
+    wsRetryTimer = setTimeout(() => {
+      wsRetryTimer = null;
+      if (gen !== wsGen || !realtimeEnabled || !role || screen === 'home') return;
+      openRealtime();
+    }, delay);
+  }
+
+  function sendWs(obj) {
+    if (!ws || ws.readyState !== 1) return false;
+    try { ws.send(JSON.stringify(obj)); return true; } catch (e) { return false; }
+  }
+
+  function openRealtime() {
+    if (!realtimeEnabled || !role || screen === 'home' || !roomCode) return;
+    const token = role === 'host' ? hostToken : guestToken;
+    if (!token) return;
+    const url = realtimeUrl(roomCode, token);
+    if (!url) return;
+    if (ws && (ws.readyState === 0 || ws.readyState === 1) && ws.__bmUrl === url) return;
+    const gen = ++wsGen;
+    clearTimeout(wsRetryTimer); wsRetryTimer = null;
+    if (ws) { try { ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null; ws.close(1000, 'switch'); } catch (e) {} ws = null; }
+    wsReady = false;
+    let sock;
+    try { sock = new WebSocket(url); } catch (e) { wsRetryCount++; scheduleRealtimeRetry(gen, 800); return; }
+    sock.__bmUrl = url;
+    ws = sock;
+    sock.onopen = () => {
+      if (gen !== wsGen) { try { sock.close(1000, 'stale'); } catch (e) {} return; }
+      wsReady = true; wsRetryCount = 0;
+      // WS 연결 중에는 폴링 중지 (진행 중인 폴링 응답은 pollGen 증가로 무시)
+      pollGen++;
+      clearTimeout(pollTimer); pollTimer = null; pollBusy = false; pollFailCount = 0;
+      clearInterval(pingTimer);
+      pingTimer = setInterval(() => { if (ws === sock) sendWs({ type: 'ping' }); }, 15000);
+      connection = connectionOk();
+      if (screen === 'lobby') renderLobbyIfChanged(); else if (screen === 'game') updateView();
+    };
+    sock.onmessage = (ev) => {
+      if (gen !== wsGen) return;
+      let data = null;
+      try { data = JSON.parse(ev.data); } catch (e) { data = null; }
+      if (!data || typeof data !== 'object') return;
+      if (data.type === 'pong') return;
+      if (data.type === 'gone') { onRoomGone(); return; }
+      if (data.type === 'room' && data.room) {
+        if (!wsReady) { wsReady = true; connection = connectionOk(); }
+        wsRetryCount = 0;
+        if (role === 'host') hostApplyRoom(data.room, data.actions || []);
+        else guestApplyRoom(data.room, data.you);
+      }
+    };
+    sock.onerror = () => { if (gen !== wsGen) return; onRealtimeDown(gen); };
+    sock.onclose = () => { if (gen !== wsGen) return; onRealtimeDown(gen); };
+  }
+
+  function onRealtimeDown(gen) {
+    if (gen !== wsGen) return;
+    wsReady = false;
+    clearInterval(pingTimer); pingTimer = null;
+    if (ws) { try { ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null; ws.close(); } catch (e) {} ws = null; }
+    if (!role || screen === 'home') return;
+    if (!disconnected && !(connection && connection.tone === 'bad')) connection = { text: '재연결 중…', tone: 'warn' };
+    if (screen === 'lobby') renderLobbyIfChanged(); else if (screen === 'game') updateView();
+    // 소켓이 끊긴 동안에는 폴링으로 계속 동기화 (KV 폴백과 동일)
+    wsRetryCount++;
+    kickPoll(0);
+    const delay = Math.min(4000, 300 * Math.pow(2, Math.min(4, wsRetryCount - 1)));
+    scheduleRealtimeRetry(gen, Math.max(400, delay));
+  }
+
+  // 방 세션 시작/복원 시: /health 능력을 확인하고 WS 지원이면 실시간 연결을 연다.
+  function armRealtime() {
+    detectRelayInfo().then(info => {
+      if (!role || screen === 'home' || !roomCode) return;
+      realtimeEnabled = !!(info && info.ok && info.hasDo);
+      if (realtimeEnabled) openRealtime();
+    }).catch(() => {});
+  }
+
+  // 앱 전환(카톡 등)에서 돌아왔을 때: 소켓이 살아 있으면 동기화 요청, 아니면 새로 연결
+  function resumeRealtime() {
+    if (!realtimeEnabled || !role || screen === 'home') return;
+    if (realtimeActive()) { sendWs({ type: 'ping' }); sendWs({ type: 'sync' }); return; }
+    wsRetryCount = 0;
+    clearTimeout(wsRetryTimer); wsRetryTimer = null;
+    if (ws) { try { ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null; ws.close(1000, 'resume'); } catch (e) {} ws = null; }
+    wsReady = false;
+    openRealtime();
   }
 
   /* ---------------- session restore (tab reload / app switch survival) ---------------- */
@@ -3486,10 +3662,11 @@ if (typeof module !== 'undefined' && module.exports) {
     relayCheck = { tone: 'idle', text: '중계 서버를 확인하는 중…' };
     renderHomeOverlay();
     try {
-      const data = await relayFetch('/health', { timeout: 8000 });
-      if (data.ok && data.hasKv) relayCheck = { tone: 'ok', text: '중계 서버 정상 — KV 저장소 연결됨' };
-      else if (data.ok) relayCheck = { tone: 'warn', text: '중계 서버는 응답하지만 KV 바인딩(ROOMS)이 연결되지 않았어요' };
-      else relayCheck = { tone: 'bad', text: data.error || '중계 서버가 정상 응답하지 않아요' };
+      const info = await detectRelayInfo(true);
+      if (info && info.ok && info.hasDo) relayCheck = { tone: 'ok', text: '중계 서버 정상 — 실시간(Durable Object·WebSocket) 연결됨' };
+      else if (info && info.ok && info.hasKv) relayCheck = { tone: 'ok', text: '중계 서버 정상 — KV 저장소 연결됨 (폴링 모드)' };
+      else if (info && info.ok) relayCheck = { tone: 'warn', text: '중계 서버는 응답하지만 저장소(KV/DO)가 연결되지 않았어요' };
+      else relayCheck = { tone: 'bad', text: '중계 서버가 정상 응답하지 않아요' };
     } catch (e) {
       relayCheck = { tone: 'bad', text: '중계 서버에 닿지 못했어요. 주소와 인터넷 연결을 확인해 주세요.' };
     }
@@ -3685,8 +3862,9 @@ if (typeof module !== 'undefined' && module.exports) {
           else BMUI.toast('전송하지 못했어요', data.error || '잠시 후 다시 시도해 주세요', 'bad');
           return;
         }
-        // 호스트가 반영할 때까지 빠르게 폴링
-        kickPoll(350);
+        // 호스트가 반영할 때까지: 실시간 WS 면 서버 push 로 오고,
+        // KV 폴백 모드면 빠르게 폴링한다.
+        if (!realtimeActive()) kickPoll(250);
         waitingTimer = setTimeout(() => {
           if (waitingServer && role === 'guest' && screen === 'game' && state && state.seq === baseSeq) {
             waitingServer = false;
@@ -3854,7 +4032,7 @@ if (typeof module !== 'undefined' && module.exports) {
     if (role === 'host') {
       if (cur.ai) { maybeScheduleAI(); return; }
       if (cur.id === myPlayerId) maybeShowPending();
-      else kickPoll(400);   // 게스트 차례 → 행동이 빨리 도착하도록 폴링 당김
+      else kickPoll(400);   // 게스트 차례 → KV 폴백일 때만 폴링 당김(실시간이면 push)
       return;
     }
     if (cur.id === myPlayerId) maybeShowPending();
@@ -3895,7 +4073,7 @@ if (typeof module !== 'undefined' && module.exports) {
     if (isNetwork() && role !== 'host') return;
     const cur = current(state);
     if (!cur || !cur.ai) return;
-    const base = delay != null ? delay : (state.pending ? (state.pending.type === 'card' ? 650 : 500) : 520);
+    const base = delay != null ? delay : (state.pending ? (state.pending.type === 'card' ? 520 : 380) : 400);
     const wait = Math.max(35, Math.round(base * aiSpeed(state)));
     aiTimer = setTimeout(runAIStep, wait);
   }
@@ -3965,7 +4143,7 @@ if (typeof module !== 'undefined' && module.exports) {
     shownPendingSeq = -1; winnerShownSeq = -1; netStateQueue = []; pendingAcks = []; lastFx = [];
     hostSeatPlayer = [null, null, null, null];
     hostGuestMiss = [0, 0, 0, 0];
-    connection = { text: '연결됨', tone: 'ok' }; lobbyPhase = 'ready'; lobbyError = null;
+    connection = connectionOk(); lobbyPhase = 'ready'; lobbyError = null;
     BMUI.closeOverlay(); BMUI.clearConfetti(); BMUI.hideHandoff();
     updateView();
     renderLobbyOverlay();
@@ -4003,6 +4181,7 @@ if (typeof module !== 'undefined' && module.exports) {
   }
   function kickPoll(delay) {
     if (!role || screen === 'home' || !roomCode) return;
+    if (realtimeActive()) return;   // 실시간 WebSocket 연결 중에는 폴링하지 않는다
     clearTimeout(pollTimer);
     const gen = pollGen;
     pollTimer = setTimeout(() => {
@@ -4011,16 +4190,17 @@ if (typeof module !== 'undefined' && module.exports) {
     }, Math.max(0, delay == null ? 0 : delay));
   }
   function nextPollDelay() {
-    if (screen === 'lobby') return 1500;
+    // v3.0: KV 폴백 모드에서도 체감 속도를 올린 빠른 폴링
+    if (screen === 'lobby') return 800;
     if (role === 'guest') {
-      if (waitingServer) return 500;
+      if (waitingServer) return 250;
       const cur = state ? current(state) : null;
-      if (cur && cur.id === myPlayerId) return 2500;
-      return 1500;
+      if (cur && cur.id === myPlayerId) return 1200;
+      return 600;
     }
     const cur = state ? current(state) : null;
-    if (cur && !cur.ai && cur.id !== myPlayerId) return 900;
-    return 2000;
+    if (cur && !cur.ai && cur.id !== myPlayerId) return 400;
+    return 1200;
   }
 
   /* ---------------- room snapshot ordering guard (KV eventual consistency) -------------
@@ -4051,6 +4231,7 @@ if (typeof module !== 'undefined' && module.exports) {
 
   async function pollOnce() {
     if (pollBusy || !role || screen === 'home' || !roomCode) return;
+    if (realtimeActive()) return;   // WebSocket 이 열려 있으면 HTTP 폴링은 쉽니다
     const gen = pollGen;
     pollBusy = true;
     try {
@@ -4061,10 +4242,10 @@ if (typeof module !== 'undefined' && module.exports) {
         if (data.status === 404 || data.status === 403 || data.status === 410) { onRoomGone(); return; }
         throw new Error(data.error || 'relay');
       }
-      if (pollFailCount > 0) {
+      if (pollFailCount > 0 || (connection && connection.text === '재연결 중…' && !wsReady && !realtimeActive())) {
         pollFailCount = 0;
         if (!disconnected) {
-          connection = { text: '연결됨', tone: 'ok' };
+          connection = connectionOk();
           if (screen === 'lobby') renderLobbyIfChanged(); else if (screen === 'game') updateView();
         }
       }
@@ -4221,7 +4402,7 @@ if (typeof module !== 'undefined' && module.exports) {
     updateView();
     badgeTimer = setTimeout(() => {
       if (role === 'host' && screen === 'game' && !disconnected) {
-        connection = { text: '연결됨', tone: 'ok' };
+        connection = connectionOk();
         updateView();
       }
     }, ms || 3200);
@@ -4306,12 +4487,13 @@ if (typeof module !== 'undefined' && module.exports) {
         lobbyLength = data.room.length === 'classic' ? 'classic' : 'quick';
       }
       lobbyPhase = 'ready'; lobbyError = null;
-      connection = { text: '연결됨', tone: 'ok' };
+      connection = connectionOk();
       disconnected = false; disconnectNoticeShown = false;
       saveSession();
       BMUI.toast('자리를 되찾았어요', '방으로 다시 들어왔어요', 'good');
       updateView();
       renderLobbyOverlay();
+      if (realtimeEnabled) openRealtime();   // 새 토큰으로 WebSocket 재연결
       kickPoll(500);
       return;
     }
@@ -4618,7 +4800,7 @@ if (typeof module !== 'undefined' && module.exports) {
     state = st; screen = 'game'; gameKind = 'online'; role = 'host';
     fxBusy = false; waitingServer = false; disconnected = false; handoffFor = null;
     shownPendingSeq = -1; winnerShownSeq = -1; netStateQueue = []; pendingAcks = []; lastFx = [];
-    connection = { text: '연결됨', tone: 'ok' };
+    connection = connectionOk();
     BMUI.closeOverlay(); BMUI.clearConfetti(); BMUI.hideHandoff();
     updateView();
     BMUI.Sfx.play('start');
@@ -4667,6 +4849,9 @@ if (typeof module !== 'undefined' && module.exports) {
     updateView();
     renderLobbyOverlay();
     try {
+      const info = await detectRelayInfo();
+      if (role !== 'host' || screen !== 'lobby') return;
+      realtimeEnabled = !!(info && info.ok && info.hasDo);
       const data = await relayFetch('/rooms', { method: 'POST', body: { hostName: hostName, hostColor: hostColor, length: 'quick' } });
       if (role !== 'host' || screen !== 'lobby') return;
       if (!data.ok) {
@@ -4680,9 +4865,10 @@ if (typeof module !== 'undefined' && module.exports) {
       markSnapshot(data.room);
       hostGuestMiss = [0, 0, 0, 0];
       lobbyPhase = 'ready'; lobbyError = null;
-      connection = { text: '연결됨', tone: 'ok' };
+      connection = connectionOk();
       saveSession();
       renderLobbyOverlay();
+      if (realtimeEnabled) openRealtime();
       kickPoll(300);
     } catch (e) {
       if (role !== 'host' || screen !== 'lobby') return;
@@ -4737,7 +4923,7 @@ if (typeof module !== 'undefined' && module.exports) {
         lobbySeats = normalizeSeats(room.seats);
         lobbyLength = room.length === 'classic' ? 'classic' : 'quick';
         lobbyPhase = 'ready'; lobbyError = null;
-        connection = { text: '연결됨', tone: 'ok' };
+        connection = connectionOk();
         disconnected = false; disconnectNoticeShown = false;
         if (snapshotNewer(room)) markSnapshot(room);
         updateView();
@@ -4756,7 +4942,7 @@ if (typeof module !== 'undefined' && module.exports) {
     lobbyLength = room.length === 'classic' ? 'classic' : 'quick';
     if (mine) myLobbySeat = you.seatIndex;
     lobbyPhase = 'ready'; lobbyError = null;
-    connection = { text: '연결됨', tone: 'ok' };
+    connection = connectionOk();
     disconnected = false; disconnectNoticeShown = false;
     enterGuestLobbyScreen();
     updateView();
@@ -4778,7 +4964,7 @@ if (typeof module !== 'undefined' && module.exports) {
     lobbyLength = room.length === 'classic' ? 'classic' : 'quick';
     fxBusy = false; waitingServer = false; disconnected = false; disconnectNoticeShown = false; handoffFor = null;
     shownPendingSeq = -1; winnerShownSeq = -1; netStateQueue = []; guestProcessing = false;
-    connection = { text: '연결됨', tone: 'ok' };
+    connection = connectionOk();
     BMUI.closeOverlay(); BMUI.clearConfetti(); BMUI.hideHandoff();
     updateView();
     const cur = current(state);
@@ -4818,6 +5004,9 @@ if (typeof module !== 'undefined' && module.exports) {
       }
     }, 12000);
     try {
+      const info = await detectRelayInfo();
+      if (role !== 'guest' || screen !== 'lobby') return;
+      realtimeEnabled = !!(info && info.ok && info.hasDo);
       const data = await relayFetch('/rooms/' + code + '/join', { method: 'POST', body: { name: joinName, color: joinColor } });
       if (role !== 'guest' || screen !== 'lobby') return;
       if (!data.ok) {
@@ -4834,9 +5023,10 @@ if (typeof module !== 'undefined' && module.exports) {
       lobbySeats = normalizeSeats(data.room && data.room.seats);
       lobbyLength = data.room && data.room.length === 'classic' ? 'classic' : 'quick';
       lobbyPhase = 'ready'; lobbyError = null;
-      connection = { text: '연결됨', tone: 'ok' };
+      connection = connectionOk();
       saveSession();
       renderLobbyOverlay();
+      if (realtimeEnabled) openRealtime();
       kickPoll(1200);
     } catch (e) {
       if (role !== 'guest' || screen !== 'lobby') return;
@@ -4848,6 +5038,8 @@ if (typeof module !== 'undefined' && module.exports) {
   function guestConnectionLost(text, title, message) {
     if (role !== 'guest') return;
     stopPolling();
+    closeRealtime();
+    realtimeEnabled = false;
     disconnected = true; waitingServer = false; clearTimeout(waitingTimer);
     connection = { text: text || '상대 퇴장', tone: 'bad' };
     if (screen === 'lobby') {
@@ -4960,6 +5152,8 @@ if (typeof module !== 'undefined' && module.exports) {
   function cleanupNetwork() {
     role = null; // stop handlers from reacting while tearing down
     stopPolling();
+    closeRealtime();
+    realtimeEnabled = false;
     clearSession();
     clearTimeout(joinTimeout); joinTimeout = null;
     clearTimeout(waitingTimer); waitingTimer = null;
@@ -5012,6 +5206,7 @@ if (typeof module !== 'undefined' && module.exports) {
     updateView();
     renderLobbyOverlay();
     kickPoll(0);
+    armRealtime();
     return true;
   }
 
@@ -5031,7 +5226,8 @@ if (typeof module !== 'undefined' && module.exports) {
       lobbySeats = normalizeSeats(room.seats);
       lobbyLength = room.length === 'classic' ? 'classic' : 'quick';
       lobbyPhase = 'ready'; lobbyError = null;
-      connection = { text: '연결됨', tone: 'ok' };
+      connection = connectionOk();
+      armRealtime();
       if (room.phase === 'playing' && room.state) {
         state = room.state; screen = 'game'; gameKind = 'online'; role = 'host';
         hostSeatPlayer = Array.isArray(room.playerSeatMap) ? room.playerSeatMap.slice(0, 4) : [null, null, null, null];
@@ -5075,6 +5271,7 @@ if (typeof module !== 'undefined' && module.exports) {
      BOOT
      ====================================================================== */
   function boot() {
+    try { document.documentElement.setAttribute('data-bm-version', BM_ONLINE_VERSION); } catch (e) {}
     // ?room=CODE invite link
     try {
       const params = new URLSearchParams(location.search);
@@ -5094,10 +5291,13 @@ if (typeof module !== 'undefined' && module.exports) {
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState !== 'visible' || !role || screen === 'home') return;
       if (screen === 'game' && state) updateView();
+      if (realtimeEnabled) resumeRealtime();
       kickPoll(0);
     });
     window.addEventListener('online', () => {
-      if (role && screen !== 'home') kickPoll(0);
+      if (!role || screen === 'home') return;
+      if (realtimeEnabled) resumeRealtime();
+      kickPoll(0);
     });
 
     if (!tryRestoreSession()) openHome(homeSel.tab);
